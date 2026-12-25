@@ -36,16 +36,24 @@ Use Python 3.11 or newer on the worker. Wait for a verified snapshot before star
 
 ## 3. Choose worker permissions
 
-For a public repository, Git can fetch over HTTPS without your GitHub credentials. If you want Boat to pass your configured agent logins to workers, enable that explicitly:
+Boat passes secrets and Boat credentials to a sandbox by default. Turn both off, or `boat-pool start` refuses the environment. This command also passes your configured agent logins, and leaves out GitHub access, which a public repository does not need:
 
 ```sh
 boat env set pool-workers --agents-credentials true --github false --secrets false --boat-credentials false
 ```
 
-`boat-pool start` refuses an environment that passes secrets or Boat credentials, or that adds repositories. A worker with Boat credentials could control your other sandboxes.
+`start` also refuses an environment that adds repositories. A worker with Boat credentials could control your other sandboxes.
 
 For `antigravity`, boat-pool enables the provider in T3. If the template holds an Antigravity CLI sign-in, workers reuse it. Such a template contains a credential, so never share it or its forks.
 
 Check that your provider is installed and authenticated in the worker before assigning a task. Private repositories also need read access to the target repository. Review the scope of any GitHub access you grant. Keep personal files, production secrets and unrelated repositories out of this environment.
+
+## 4. Pause idle workers
+
+```sh
+boat-pool service install
+```
+
+The service remembers the PATH from this moment. Install it again after you move `boat-pool`, `boat` or `t3`. If you start `boat-pool` through a wrapper script, let the wrapper export its own absolute path as `BOAT_POOL_PROGRAM`, and the service runs the wrapper. Its log is `~/.local/state/boat-pool/sweep.log`.
 
 Return to the [first run](../README.md#first-run) with your template ID.

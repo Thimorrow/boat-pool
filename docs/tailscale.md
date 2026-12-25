@@ -38,7 +38,7 @@ tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin
 boat-pool init --force --template "$TEMPLATE" --environment pool-workers --tailscale "$HOME/.config/boat-pool/tailscale.env"
 ```
 
-New workers now use Tailscale. Existing jobs keep the connection they started with. Leave out `--tailscale` to go back.
+New workers now use Tailscale. Existing jobs keep the connection they started with. To go back, close all Tailscale jobs first, then run the command without `--tailscale`. Until then, `reconnect` needs the credentials file.
 
 ## What reaches the worker
 

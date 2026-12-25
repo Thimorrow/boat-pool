@@ -55,6 +55,7 @@ priv fn sweep_job(mut job: Job, config: Config) -> str needs { Machine } fails {
         // The export takes time, so a new turn can have started.
         if !(activity(job)? is .Idle) { return action }
     }
+    // Boat reports "running" only while its own integrated agent works on a prompt.
     if owned(job, config)? == "running" { return action }
     boat(["stop", need(job.sandbox, "sandbox")?], 300)?
     job.phase = "pausing"
