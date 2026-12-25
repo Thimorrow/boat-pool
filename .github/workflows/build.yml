@@ -1,0 +1,43 @@
+name: Build and test
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: macos-arm64
+            sha: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            sha: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            sha: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install Blood 0.0.23
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-${{ matrix.target }}.tar.gz" -o blood.tar.gz
+          echo "${{ matrix.sha }}  blood.tar.gz" | shasum -a 256 -c -
+          mkdir compiler
+          tar xzf blood.tar.gz -C compiler
+          echo "$RUNNER_TEMP/compiler" >> "$GITHUB_PATH"
+      - run: ./scripts/build.sh
+      - run: BOAT_POOL_BIN="$PWD/dist/boat-pool" python3 -m unittest discover -s tests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boat-pool-${{ matrix.target }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error

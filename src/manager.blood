@@ -1,0 +1,842 @@
+/// Worker lifecycle: fork, connect, collect and close.
+namespace boat_pool
+
+pub const PROVIDERS: str = "codex, claudeAgent, antigravity"
+pub const TTL: u64 = 7200
+pub const REMOTE_PORT: u64 = 3773
+priv const MAX_WORKERS: u64 = 10
+priv const CHUNK: u64 = 1048576
+priv const READY_SECONDS: u64 = 600
+priv const SERVER_SECONDS: u64 = 120
+
+bundle Machine = {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random,
+}
+
+@derive(std.Json)
+pub struct Started {
+    pub ok: bool
+    pub batch_error: Option<str>
+    pub jobs: Vec<Job>
+}
+
+@derive(std.Json)
+pub struct Collected {
+    pub job: str
+    pub base: str
+    pub patch: str
+    pub patch_sha256: str
+    pub patch_size: u64
+}
+
+@derive(std.Json)
+pub struct Closed {
+    pub job: str
+    pub sandbox: Option<str>
+    pub result: str
+    pub patch: Option<str>
+}
+
+@derive(std.Json)
+priv struct CheckoutParams { job: str, name: str, origin: Option<str>, sha: Option<str>, provider: str }
+@derive(std.Json)
+priv struct ProbeParams { job: str, path: str, port: u64, environment: Option<str> }
+@derive(std.Json)
+priv struct PatchParams { job: str, path: str, base: str }
+@derive(std.Json)
+priv struct ReadParams { job: str, offset: u64, length: u64 }
+@derive(std.Json)
+priv struct JobParams { job: str }
+
+pub fn sleep_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+pub fn deadline(seconds: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + seconds * 1_000_000_000 }
+
+pub fn need(value: Option<str>, what: str) -> str fails { Fault } {
+    match value { .Some(text) => text.clone(), .None => fail Fault { message: "job has no $what; run reconnect" } }
+}
+
+// --- Sandbox checks
+
+/// Refuses when the plan does not cover `seconds` more, because Boat would then bill the wallet.
+pub fn check_time(limits: std.json.Value, seconds: u64) fails { Fault } {
+    if (number_at(limits, "subscriptionRemainingSeconds") ?? -1.0) < seconds.to_f64() {
+        fail Fault { message: "not enough subscription time: need $seconds seconds" }
+    }
+}
+
+priv fn check_limits(count: u64, config: Config) needs { std.sys.Process } fails { Fault } {
+    let list = boat(["list", "--label", "pool=${config.pool}"], 120)?
+    let .Some(boxes) = list.get_view("sandboxes") else { fail Fault { message: "boat list returned no sandboxes" } }
+    let total = count
+    for i in 0..boxes.len() {
+        if boxes.at_view(i) is .Some(box) { if !is_stopped(text_at(box, "state") ?? "") { total += 1 } }
+    }
+    if total > MAX_WORKERS { fail Fault { message: "a pool can have at most $MAX_WORKERS running workers" } }
+    let limits = boat(["limits", "--all"], 120)?
+    if !true_at(limits, "canStart") {
+        fail Fault { message: "Boat does not allow new sandboxes now (canStart is not true)" }
+    }
+    let wanted = count.to_f64()
+    check_time(limits, total * TTL)?
+    // These fields are optional. When present, they prevent paid starts and a partial batch.
+    if number_at(limits, "maxActiveSandboxes") is .Some(most) {
+        if most - (number_at(limits, "activeSandboxes") ?? 0.0) < wanted {
+            fail Fault { message: "not enough concurrent sandbox capacity" }
+        }
+    }
+    if limits.get_view("starts") is .Some(starts) {
+        for window in ["minute", "hour", "day"] {
+            if starts.get_view(window) is .Some(usage) {
+                if (number_at(usage, "remaining") ?? wanted) < wanted {
+                    fail Fault { message: "not enough included starts in this $window" }
+                }
+            }
+        }
+    }
+}
+
+pub fn is_stopped(state: str) -> bool { state == "stopped" || state == "archived" }
+pub fn is_running(state: str) -> bool { state == "ready" || state == "idle" || state == "running" }
+
+/// Proves that the sandbox belongs to this pool and job, and returns its state.
+pub fn owned(job: Job, config: Config) -> str needs { std.sys.Process } fails { Fault } {
+    let (state, _) = owned_until(job, config)?
+    state
+}
+
+/// Like `owned`, and also returns when Boat stops the sandbox by itself, or "".
+pub fn owned_until(job: Job, config: Config) -> (str, str) needs { std.sys.Process } fails { Fault } {
+    let id = need(job.sandbox, "sandbox")?
+    let info = boat(["info", id.clone()], 120)?
+    let ours = false
+    let state = "unknown"
+    let until = ""
+    if info.get_view("sandbox") is .Some(box) {
+        state = text_at(box, "state") ?? "unknown"
+        until = text_at(box, "archiveAfter") ?? ""
+        if box.get_view("labels") is .Some(labels) {
+            ours = text_at(box, "id") == .Some(id.clone())
+                && text_at(labels, "pool") == .Some(config.pool.clone())
+                && text_at(labels, "job") == .Some(job.job.clone())
+        }
+    }
+    if !ours || id == config.template || job.pool != config.pool {
+        fail Fault { message: "ownership check failed for sandbox $id" }
+    }
+    (state, until)
+}
+
+priv fn usable(job: Job, config: Config, wait: bool) needs { std.sys.Clock, std.sys.Process } fails { Fault } {
+    let limit = deadline(READY_SECONDS)
+    while true {
+        let state = owned(job, config)?
+        if is_running(state) { return }
+        // Boat has many names for a sandbox that is still starting.
+        let pending = !is_stopped(state) && !"archiving stopping error deleted unknown".split(" ").contains(state.clone())
+        if !wait || !pending || std.sys.Clock.now() > limit {
+            let id = need(job.sandbox, "sandbox")?
+            let hint = if is_stopped(state) { "; run: boat-pool reconnect ${job.job}" } else { "" }
+            fail Fault { message: "sandbox $id is $state$hint" }
+        }
+        sleep_ms(3000)
+    }
+}
+
+/// Resumes a stopped worker. Its processes are usually gone, but its files are kept.
+priv fn wake(mut job: Job, config: Config) needs { Machine } fails { Fault } {
+    let limit = deadline(READY_SECONDS)
+    while "archiving stopping".split(" ").contains(owned(job, config)?) && std.sys.Clock.now() < limit { sleep_ms(3000) }
+    if !is_stopped(owned(job, config)?) { return }
+    {
+        let guard = pool_lock()?
+        defer std.sys.Fs.close_quiet(move guard)
+        check_limits(1, config)?
+        boat(["resume", need(job.sandbox, "sandbox")?, "--ttl", "$TTL", "--no-wait"], 300)?
+    }
+    while is_stopped(owned(job, config)?) {
+        if std.sys.Clock.now() > limit { fail Fault { message: "the sandbox did not resume" } }
+        sleep_ms(1000)
+    }
+}
+
+/// Serializes everything that starts sandboxes, so that limits hold and the template stays stopped.
+pub fn pool_lock() -> std.os.Fd needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let root = state_dir()?
+    private_dir(root)?
+    lock("$root/pool.lock", true)?
+}
+
+priv fn is_sandbox_id(id: str) -> bool { is_name(id, "_-") }
+
+/// Finds the fork of a job whose ID was lost, by its unique labels.
+priv fn find_sandbox(mut job: Job, config: Config) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Fault } {
+    let found = boat(["list", "--label", "pool=${config.pool}", "--label", "job=${job.job}"], 120) catch {
+        // Only a missing sandbox may count as gone, not a failed search.
+        Fault { message, .. } => fail Fault { message },
+    }
+    let .Some(boxes) = found.get_view("sandboxes") else { fail Fault { message: "boat list returned no sandboxes" } }
+    if !boxes.is_array() || boxes.len() > 1 { fail Fault { message: "cannot identify the sandbox of this job" } }
+    let .Some(box) = boxes.at_view(0) else { return false }
+    let id = text_at(box, "id") ?? ""
+    if !is_sandbox_id(id) { fail Fault { message: "boat list returned an invalid sandbox ID" } }
+    job.sandbox = .Some(id)
+    owned(job, config) catch { Fault { message, .. } => fail Fault { message } }
+    job.save()?
+    true
+}
+
+// --- Tunnel
+
+priv fn tunnel_args(job: Job) -> Vec<str> {
+    let port = job.port ?? 0
+    ["boat", "--json", "--no-update", "forward", job.sandbox.clone() ?? "", "--bind", "127.0.0.1",
+        "--local", "$port", "--remote", "$REMOTE_PORT"]
+}
+
+/// True only when the recorded PID still runs exactly our forward command.
+priv fn tunnel_alive(job: Job) -> bool needs { std.sys.Process } fails { Fault } {
+    let .Some(pid) = job.tunnel_pid else { return false }
+    if pid < 2 || job.port.is_none() || job.sandbox.is_none() { return false }
+    let shown = run(["ps", "-ww", "-o", "args=", "-p", "$pid"], 10, .None)?
+    let args = tunnel_args(job)
+    shown.stdout.trim().ends_with(std.text.join(args[1..args.len()].to_vec(), " "))
+}
+
+priv fn stop_tunnel(mut job: Job)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Fault } {
+    let pid = job.tunnel_pid ?? 0
+    for signal in ["TERM", "KILL"] {
+        if tunnel_alive(job)? {
+            // The tunnel leads its own process group.
+            run(["/bin/sh", "-c", "kill -s $signal -- -$pid"], 10, .None)?
+            for _ in 0..30 {
+                if !tunnel_alive(job)? { break }
+                sleep_ms(100)
+            }
+        }
+    }
+    if tunnel_alive(job)? { fail Fault { message: "cannot stop tunnel process $pid" } }
+    // If only the Boat parent died, its detached SSH forward can still
+    // own the port. Match the old group, orphan status and exact mapping.
+    if pid > 1 && job.port.is_some() && job.sandbox.is_some() {
+        let port = job.port ?? 0
+        let mapping = "127.0.0.1:$port:127.0.0.1:$REMOTE_PORT"
+        let cleanup = r##"
+            if ps -p "$1" >/dev/null 2>&1; then exit 0; fi
+            ps -axww -o pid=,pgid=,ppid=,args= |
+            awk -v group="$1" -v mapping="$2" '
+                $2 == group && $3 == 1 && $4 ~ /(^|\/)ssh$/ {
+                    for (i=5;i<=NF;i++) if ($i == mapping && $(i-1) == "-L") print $1
+                }' | while read -r child; do kill -TERM "$child"; done
+        "##
+        run(["/bin/sh", "-c", cleanup, "cleanup", "$pid", mapping], 10, .None)?
+    }
+    job.tunnel_pid = .None
+    job.save()?
+}
+
+/// Returns the port when it can be bound on loopback. Port 0 picks a free one.
+priv fn free_port(port: u64) -> Option<u64> needs { std.sys.Net } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), .{}) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    let bound = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => return .None }
+    .Some(bound.to_u64())
+}
+
+priv fn accepts(port: u64) -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None) catch { std.sys.IoError { .. } => return false }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+priv fn address(job: Job) -> str {
+    if job.host is .Some(host) { return "http://$host:$REMOTE_PORT" }
+    let port = job.port ?? 0
+    "http://127.0.0.1:$port"
+}
+
+priv fn open_tunnel(mut job: Job) needs { Machine } fails { Fault } {
+    if tunnel_alive(job)? && accepts(job.port ?? 0) { return }
+    stop_tunnel(mut job)?
+    // A linked environment keeps its address, so its port must stay the same.
+    if !job.linking && (job.port.is_none() || free_port(job.port ?? 0).is_none()) {
+        let links = linked()?
+        for _ in 0..20 {
+            job.port = free_port(0)
+            // An address that an old link still uses would make our own link ambiguous.
+            if at_address(links, address(job)).is_empty() { break }
+            job.port = .None
+        }
+    }
+    let port = job.port ?? 0
+    if port == 0 { fail Fault { message: "no free local port" } }
+    if free_port(port).is_none() { fail Fault { message: "local port $port is in use by another process" } }
+    let dir = job_dir(job.job)?
+    let log = "$dir/tunnel.log"
+    create_private(log)?
+    let args = tunnel_args(job)
+    let cmd = std.sys.command(args[0])
+    for arg in args[1..args.len()] { std.sys.arg(mut cmd, arg) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log.clone(), append: true },
+        stderr: .MergeStdout,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { _ => fail Fault { message: "cannot run boat forward" } }
+    job.tunnel_pid = .Some(child.pid().to_u64())
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {},
+        .Err(std.sys.IoDetachError { child: kept, error: _ }) => {
+            std.sys.IoChild.abort(move kept)
+            fail Fault { message: "cannot detach boat forward" }
+        },
+    }
+    job.save()?
+    let limit = deadline(SERVER_SECONDS)
+    // The new process needs a moment before ps shows its own command line.
+    sleep_ms(200)
+    while std.sys.Clock.now() < limit && tunnel_alive(job)? {
+        if accepts(port) {
+            // If another process took the port, our forward exits at once.
+            sleep_ms(300)
+            if tunnel_alive(job)? { return }
+        }
+        sleep_ms(300)
+    }
+    stop_tunnel(mut job)?
+    fail Fault { message: "tunnel did not start; see $log" }
+}
+
+// --- Linked environments
+
+pub struct Link { pub id: str, pub urls: Vec<str> }
+
+priv fn linked() -> Vec<Link> needs { std.sys.Process } fails { Fault } {
+    let output = run(["t3", "environment", "list", "--json"], 60, .None)?
+    if !succeeded(output) { fail Fault { message: "cannot list linked T3 environments" } }
+    let list = parse(output.stdout, "t3 environment list")?
+    if !list.is_array() { fail Fault { message: "t3 environment list returned an unexpected result" } }
+    let links: Vec<Link> = []
+    for i in 0..list.len() {
+        let .Some(entry) = list.at_view(i) else { break }
+        let id = text_at(entry, "environmentId") ?? ""
+        let urls: Vec<str> = []
+        if entry.get_view("urls") is .Some(found) {
+            for j in 0..found.len() {
+                if found.at_view(j) is .Some(url) { urls.push(url.as_str() ?? "") }
+            }
+        }
+        if id.is_empty() || urls.is_empty() { fail Fault { message: "t3 environment list has an incomplete entry" } }
+        links.push(Link { id, urls: move urls })
+    }
+    links
+}
+
+priv fn at_address(links: Vec<Link>, url: str) -> Vec<str> {
+    let slashed = "$url/"
+    [link.id.clone() for link in links if link.urls.contains(url) || link.urls.contains(slashed)]
+}
+
+priv fn has_id(links: Vec<Link>, id: str) -> bool {
+    for link in links { if link.id == id { return true } }
+    false
+}
+
+/// Records the environment at our own address, if there is exactly one.
+priv fn adopt_link(mut job: Job) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Fault } {
+    let ids = at_address(linked()?, address(job))
+    if ids.len() > 1 { fail Fault { message: "several T3 environments use the address of this job" } }
+    if ids.is_empty() { return false }
+    if job.environment is .Some(known) {
+        if known != ids[0] { fail Fault { message: "another T3 environment uses the address of this job" } }
+    }
+    job.environment = .Some(ids[0].clone())
+    job.save()?
+    true
+}
+
+/// Connects the worker to the tailnet and records its address.
+priv fn open_tailnet(mut job: Job, config: Config) needs { Machine } fails { Fault } {
+    let .Some(path) = config.tailscale else {
+        fail Fault { message: "this worker uses Tailscale; run init with --tailscale again" }
+    }
+    let node = join_tailnet(job, need(job.sandbox, "sandbox")?, path)?
+    if job.host != .Some(node.host.clone()) {
+        // A resumed worker can get a new name. The link with the old one is then useless.
+        unlink(mut job)?
+        job.host = .Some(node.host.clone())
+        job.save()?
+    }
+    wait_reachable(address(job), node.ip)?
+}
+
+priv fn link(mut job: Job, access: str) needs { Machine } fails { Fault } {
+    let root = state_dir()?
+    let guard = lock("$root/link.lock", true)?
+    defer std.sys.Fs.close_quiet(move guard)
+    if job.linking {
+        if adopt_link(mut job)? { return }
+    } else if !at_address(linked()?, address(job)).is_empty() {
+        fail Fault { message: "another T3 environment already uses the address of this job; run reconnect" }
+    }
+    // Saved first: an entry with our address is ours from here on, also after an interruption.
+    job.linking = true
+    job.environment = .None
+    job.save()?
+    let sandbox = need(job.sandbox, "sandbox")?
+    let credential = match remote(sandbox, "~/.local/bin/t3 auth pairing create --ttl 2m --json", 60)? {
+        .Ok(stdout) => text_at(parse(stdout, "t3 auth pairing create")?, "credential") ?? "",
+        .Err(_) => "",
+    }
+    let valid = !credential.is_empty()
+    for b in std.bytes.of_str(credential) { if b <= ' ' || b > '~' { valid = false } }
+    if !valid { fail Fault { message: "worker did not return a pairing credential" } }
+    // The credential goes only through stdin. It is never stored or printed.
+    let url = address(job)
+    let result = run(["t3", "environment", "link", "--from", "-", "--access", access.clone()], 90,
+        .Some("$url $credential\n"))?
+    if !succeeded(result) || !adopt_link(mut job)? {
+        fail Fault { message: "t3 environment link failed; the template must not contain T3 state" }
+    }
+}
+
+/// Removes everything on this machine that points to the worker.
+pub fn disconnect(mut job: Job) needs { Machine } fails { Fault } {
+    unlink(mut job)?
+    stop_tunnel(mut job)?
+}
+
+priv fn unlink(mut job: Job) needs { Machine } fails { Fault } {
+    if job.linking {
+        adopt_link(mut job)?
+        if job.environment is .Some(id) {
+            if has_id(linked()?, id) {
+                run(["t3", "environment", "unlink", id.clone()], 90, .None)?
+                if has_id(linked()?, id) { fail Fault { message: "t3 environment unlink failed" } }
+            }
+        }
+    }
+    job.linking = false
+    job.environment = .None
+    job.save()?
+}
+
+// --- Commands
+
+priv fn server(job: Job) -> str needs { std.sys.Process } fails { Fault } {
+    let params = ProbeParams { job: job.job.clone(), path: need(job.checkout, "checkout")?, port: REMOTE_PORT, environment: job.environment.clone() }
+    let result = worker(need(job.sandbox, "sandbox")?, "probe", std.json.encode(params), 60)?
+    text_at(result, "server") ?? "unknown"
+}
+
+/// Brings a job to the ready phase. Each step is safe to repeat.
+priv fn connect(mut job: Job, config: Config) needs { Machine } fails { Fault } {
+    if job.sandbox.is_none() && !find_sandbox(mut job, config)? {
+        fail Fault { message: "the fork was not created; close this job and start again" }
+    }
+    wake(mut job, config)?
+    usable(job, config, true)?
+    let sandbox = need(job.sandbox, "sandbox")?
+    if job.checkout.is_none() {
+        let params = CheckoutParams { job: job.job.clone(), name: "scratch", origin: .None, sha: .None, provider: job.provider.clone() }
+        if job.repo != "@scratch" {
+            params.name = job.repo[(job.repo.find("/") ?? 0) + 1..job.repo.len()].clone()
+            params.origin = .Some("https://github.com/${job.repo}.git")
+            params.sha = .Some(job.sha.clone())
+        }
+        let made = worker(sandbox, "checkout", std.json.encode(params), 600)?
+        job.checkout = text_at(made, "checkout")
+        job.base = text_at(made, "base")
+        job.remote_state = text_at(made, "state")
+        if job.checkout.is_none() || job.base.is_none() || job.remote_state.is_none() {
+            fail Fault { message: "worker checkout returned an incomplete result" }
+        }
+        job.phase = "checked-out"
+        job.save()?
+    }
+    let state = server(job)?
+    if state == "stopped" {
+        // Saved first: from here on, the worker can hold agent work.
+        job.launched = true
+        job.save()?
+        let path = quote(need(job.checkout, "checkout")?)
+        let home = need(job.remote_state, "remote state")?
+        let pid_file = quote("$home/t3.pid")
+        boat(["exec", "--detach", sandbox.clone(),
+            "cd $path && echo $$$$ > $pid_file && exec ~/.local/bin/t3 --host 127.0.0.1 --port $REMOTE_PORT --no-browser --auto-bootstrap-project-from-cwd"], 120)?
+    }
+    let limit = deadline(SERVER_SECONDS)
+    while state != "running" {
+        if state == "foreign" { fail Fault { message: "another process uses port $REMOTE_PORT on the worker" } }
+        if std.sys.Clock.now() > limit { fail Fault { message: "T3 did not start on the worker" } }
+        sleep_ms(1000)
+        state = server(job)?
+    }
+    if job.tailscale { open_tailnet(mut job, config)? } else { open_tunnel(mut job)? }
+    link(mut job, config.access)?
+    job.phase = "ready"
+    job.active = now_text()
+    job.error = .None
+    job.save()?
+}
+
+/// Connects under the lock of the job, and records a failure in it.
+priv fn connect_recorded(mut job: Job, config: Config) needs { Machine } fails { Fault } {
+    connect(mut job, config) catch {
+        Fault { message, gone } => {
+            job.error = .Some(message.clone())
+            job.save()?
+            fail Fault { message, gone }
+        },
+    }
+}
+
+pub fn job_lock(name: str, wait: bool) -> std.os.Fd needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let dir = job_dir(name)?
+    lock("$dir/lock", wait)?
+}
+
+priv fn check_target(repo: str, sha: str, providers: Vec<str>) fails { Fault } {
+    if repo == "@scratch" {
+        if sha != "-" { fail Fault { message: "use '-' as the SHA of @scratch" } }
+    } else {
+        let parts = repo.split("/")
+        if parts.len() != 2 || !is_name(parts[0], "-") || !is_name("x${parts[1]}", "._-")
+            || parts[1].is_empty() || parts[1] == "." || parts[1] == ".." || repo.ends_with(".git") {
+            fail Fault { message: "repository must be OWNER/REPO or @scratch" }
+        }
+        if sha.len() != 40 || !std.enc.is_lower_hex(sha) {
+            fail Fault { message: "SHA must be a full lowercase 40-character commit ID" }
+        }
+    }
+    for provider in providers {
+        if !PROVIDERS.split(", ").contains(provider.clone()) { fail Fault { message: "providers must be in: $PROVIDERS" } }
+    }
+    if providers.is_empty() || providers.len() > MAX_WORKERS {
+        fail Fault { message: "name 1 to $MAX_WORKERS providers: $PROVIDERS" }
+    }
+}
+
+/// Agents on a worker can read everything that its Boat environment passes on.
+priv fn check_environment(name: str) needs { std.sys.Process } fails { Fault } {
+    let reply = boat(["env", "list"], 120)?
+    let .Some(list) = reply.get_view("environments") else { fail Fault { message: "boat env list returned no environments" } }
+    for i in 0..list.len() {
+        let .Some(entry) = list.at_view(i) else { break }
+        if text_at(entry, "name") != .Some(name.clone()) { continue }
+        let (.Some(passes), .Some(repos)) = (entry.get_view("effective"), entry.get_view("selectedRepositories")) else {
+            fail Fault { message: "boat env list has an incomplete entry for $name" }
+        }
+        let problems: Vec<str> = []
+        // Only an explicit false is safe: Boat passes both by default.
+        for (field, option) in [("passSecrets", "--secrets"), ("passSandboxCredentials", "--boat-credentials")] {
+            let off = match passes.get_view(field) { .Some(v) => v.as_bool() == .Some(false), .None => false }
+            if !off { problems.push("$option false") }
+        }
+        if !problems.is_empty() {
+            let options = std.text.join(problems, " ")
+            fail Fault { message: "Boat environment $name passes secrets to workers; run: boat env set $name $options" }
+        }
+        if repos.len() > 0 { fail Fault { message: "Boat environment $name adds repositories to workers; remove them" } }
+        return
+    }
+    fail Fault { message: "Boat environment $name does not exist" }
+}
+
+priv fn environment_for(repo: str, config: Config) -> str {
+    for entry in config.environments { if entry.repo.lower() == repo.lower() { return entry.environment.clone() } }
+    config.environment.clone()
+}
+
+priv fn fork_job(mut job: Job, config: Config)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Fault } {
+    let reply = boat(["fork", config.template.clone(), "--environment", environment_for(job.repo, config), "--ttl", "$TTL",
+        "--no-monitoring", "--label", "pool=${config.pool}", "--label", "job=${job.job}"], 300)?
+    let id = text_at(reply, "id") ?? ""
+    if !is_sandbox_id(id) { fail Fault { message: "boat fork did not return a sandbox ID" } }
+    job.sandbox = .Some(id)
+    job.phase = "forked"
+    job.save()?
+}
+
+pub fn start(repo: str, sha: str, providers: Vec<str>) -> Started needs { Machine } fails { Fault } {
+    check_target(repo, sha, providers)?
+    let config = load_config()?
+    check_environment(environment_for(repo, config))?
+    if config.tailscale is .Some(path) { check_tailnet(path)? }
+    let forks = fork_all(repo, sha, providers, config)?
+    // One process per worker connects them at the same time, each under the lock of its job.
+    let program = self_path()?
+    let children: Vec<std.sys.IoChild> = []
+    for job in forks.jobs {
+        if job.sandbox.is_some() {
+            let cmd = std.sys.command(program)
+            std.sys.arg(mut cmd, "reconnect")
+            std.sys.arg(mut cmd, job.job)
+            let options = std.sys.SpawnOptions {
+                stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true,
+            }
+            // Without its process, the job stays recorded and `reconnect` finishes it.
+            if (try std.sys.spawn_io(cmd, options)) is .Ok(child) { children.push(move child) }
+        }
+    }
+    for child in move children { std.sys.IoChild.wait(move child) ?? .Code(1) }
+    let jobs: Vec<Job> = []
+    let ok = forks.batch_error.is_none()
+    for job in forks.jobs {
+        let now = load_job(job.job)?
+        if now.phase != "ready" { ok = false }
+        jobs.push(move now)
+    }
+    Started { ok, batch_error: forks.batch_error.clone(), jobs: move jobs }
+}
+
+/// The path of this executable, for child processes and the background service.
+pub fn self_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    let name = ""
+    if std.sys.Env.arg0_bytes() is .Some(raw) { name = raw.to_str() ?? "" }
+    let found: Option<str> = if name.contains("/") { .Some(name.clone()) } else { std.sys.which(name, .BinaryOnly) }
+    let .Some(path) = found else { fail Fault { message: "cannot find the boat-pool executable" } }
+    if path.starts_with("/") { return path.clone() }
+    let here = run(["pwd", "-P"], 10, .None)?.stdout.trim().clone()
+    std.path.join(here, path)
+}
+
+priv struct Forks { jobs: Vec<Job>, batch_error: Option<str> }
+
+priv fn fork_all(repo: str, sha: str, providers: Vec<str>, config: Config) -> Forks needs { Machine } fails { Fault } {
+    let guard = pool_lock()?
+    defer std.sys.Fs.close_quiet(move guard)
+    let jobs: Vec<Job> = []
+    let batch_error: Option<str> = .None
+    for i in 0..providers.len() {
+        let limited: Result<(), Fault> = try check_limits(providers.len() - i, config)
+        if limited is .Err(problem) {
+            if jobs.is_empty() { fail Fault { message: problem.message.clone() } }
+            batch_error = .Some(problem.message.clone())
+            break
+        }
+        let id = hex_id(8)?
+        let now = now_text()
+        let job = Job {
+            job: "job-$id", pool: config.pool.clone(), provider: providers[i].clone(), repo: repo.clone(),
+            sha: sha.clone(), created: now.clone(), phase: "forking", error: .None, sandbox: .None, checkout: .None,
+            base: .None, remote_state: .None, port: .None, tunnel_pid: .None, environment: .None, patch: .None,
+            patch_sha256: .None, patch_size: .None, collected: .None, sandbox_state: .None, tunnel: .None,
+            linked: .None, active: now, tailscale: config.tailscale.is_some(),
+        }
+        // Saved before the fork, so that a lost reply can be recovered by label.
+        job.save()?
+        let forked: Result<(), Fault> = try fork_job(mut job, config)
+        if forked is .Err(problem) {
+            job.error = .Some(problem.message.clone())
+            batch_error = .Some(problem.message.clone())
+            job.save()?
+        }
+        jobs.push(move job)
+        if batch_error.is_some() { break }
+    }
+    Forks { jobs: move jobs, batch_error }
+}
+
+pub fn status() -> Vec<Job> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    let config = load_config()?
+    let jobs = all_jobs()?
+    let links: Result<Vec<Link>, Fault> = try linked()
+    for job in mut jobs {
+        if job.phase != "closed" {
+            job.sandbox_state = .Some(owned(job, config) catch { Fault { message, .. } => "unknown: $message" })
+            if !job.tailscale { job.tunnel = .Some(tunnel_alive(job)?) }
+            if links is .Ok(found) {
+                job.linked = .Some(match job.environment { .Some(id) => has_id(found, id), .None => false })
+            }
+        }
+    }
+    jobs
+}
+
+priv fn open_job(name: str) -> Job needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let job = load_job(name)?
+    if job.phase == "closed" { fail Fault { message: "$name is already closed" } }
+    job
+}
+
+pub fn reconnect(name: str) -> Job needs { Machine } fails { Fault } {
+    let config = load_config()?
+    open_job(name)?
+    let guard = job_lock(name, true)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let job = open_job(name)?
+    connect_recorded(mut job, config)?
+    job
+}
+
+/// Restarts the idle time of a worker, for longer preparations.
+pub fn touch(name: str) -> Job needs { Machine } fails { Fault } {
+    open_job(name)?
+    let guard = job_lock(name, true)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let job = open_job(name)?
+    job.active = now_text()
+    job.save()?
+    job
+}
+
+priv struct PatchInfo { sha256: str, size: u64 }
+
+priv fn make_patch(job: Job) -> PatchInfo needs { std.sys.Process } fails { Fault } {
+    let params = PatchParams {
+        job: job.job.clone(), path: need(job.checkout, "checkout")?, base: need(job.base, "base commit")?,
+    }
+    let result = worker(need(job.sandbox, "sandbox")?, "patch", std.json.encode(params), 600)?
+    let sha256 = text_at(result, "sha256") ?? ""
+    let .Some(size) = count_at(result, "size") else { fail Fault { message: "worker returned no patch size" } }
+    if sha256.len() != 64 || !std.enc.is_lower_hex(sha256) {
+        fail Fault { message: "worker returned an invalid patch description" }
+    }
+    PatchInfo { sha256, size }
+}
+
+pub fn collect(name: str) -> Collected needs { Machine } fails { Fault } {
+    let config = load_config()?
+    open_job(name)?
+    let guard = job_lock(name, true)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let job = open_job(name)?
+    usable(job, config, false)?
+    store_patch(mut job)?
+    job.collected = .Some(now_text())
+    job.active = now_text()
+    job.save()?
+    Collected {
+        job: name.clone(), base: need(job.base, "base commit")?, patch: need(job.patch, "patch")?,
+        patch_sha256: need(job.patch_sha256, "patch")?, patch_size: job.patch_size ?? 0,
+    }
+}
+
+/// Stores the current changes of a worker as a verified local patch.
+pub fn store_patch(mut job: Job) needs { Machine } fails { Fault } {
+    let sandbox = need(job.sandbox, "sandbox")?
+    let info = make_patch(job)?
+    let data = std.bytes.Bytes.new()
+    while data.len() < info.size {
+        let params = ReadParams { job: job.job.clone(), offset: data.len(), length: CHUNK }
+        let reply = worker(sandbox, "read", std.json.encode(params), 120)?
+        let chunk = std.enc.base64_decode_vec(text_at(reply, "data") ?? "", .Standard) catch {
+            _ => fail Fault { message: "worker returned invalid patch data" },
+        }
+        if chunk.is_empty() { break }
+        data.push_bytes(chunk)
+    }
+    if data.len() != info.size || std.enc.hex_32(std.crypto.sha256(data.view_of())) != info.sha256 {
+        fail Fault { message: "patch failed SHA-256 verification; nothing was stored" }
+    }
+    // Named by content, so a later collect never destroys an earlier patch.
+    let dir = job_dir(job.job)?
+    let path = "$dir/${info.sha256}.patch"
+    write_private(path, data.view_of())?
+    // `close` deletes only what the user collected, not what was stored automatically.
+    if job.patch_sha256 != .Some(info.sha256.clone()) { job.collected = .None }
+    job.patch = .Some(path)
+    job.patch_sha256 = .Some(info.sha256.clone())
+    job.patch_size = .Some(info.size)
+    job.save()?
+}
+
+pub enum Activity { Busy(str), Recent, Idle }
+
+pub fn activity(job: Job) -> Activity needs { std.sys.Process } fails { Fault } {
+    let result = worker(need(job.sandbox, "sandbox")?, "activity", std.json.encode(JobParams { job: job.job.clone() }), 60)?
+    let (.Some(active), .Some(processes)) = (count_at(result, "active"), result.get_view("processes")) else {
+        fail Fault { message: "worker returned no activity" }
+    }
+    if active > 0 { return .Busy("$active active T3 runs") }
+    if processes.len() > 0 {
+        let names = [text.as_str() ?? "" for text in [processes.at(i) ?? .Null for i in 0..processes.len()]]
+        let shown = std.text.join(names, ", ")
+        return .Busy("active processes: $shown")
+    }
+    if true_at(result, "recent") { .Recent } else { .Idle }
+}
+
+priv fn require_idle(job: Job) needs { std.sys.Clock, std.sys.Process } fails { Fault } {
+    // Short commands of a finished turn may need a moment to exit.
+    for wait in [1000i64, 2000, 0] {
+        if activity(job)? is .Busy(what) {
+            if wait == 0 { fail Fault { message: "the worker is still busy: $what" } }
+            sleep_ms(wait)
+        } else {
+            return
+        }
+    }
+}
+
+/// Refuses unless the worker is idle and all of its changes are stored locally.
+priv fn check_closable(job: Job, config: Config)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Fault } {
+    if !job.launched {
+        // T3 never ran here, so there is no agent work to lose.
+        owned(job, config)?
+        return
+    }
+    usable(job, config, false)?
+    let (.Some(digest), .Some(path)) = (job.patch_sha256.clone(), job.patch.clone()) else {
+        fail Fault { message: "no patch collected; run: boat-pool collect ${job.job}" }
+    }
+    if job.collected.is_none() {
+        fail Fault { message: "the latest patch was stored automatically; review it with: boat-pool collect ${job.job}" }
+    }
+    let stored = std.sys.Fs.read(path) catch { _ => fail Fault { message: "cannot read the collected patch" } }
+    if std.enc.hex_32(std.crypto.sha256(stored)) != digest {
+        fail Fault { message: "the stored patch is damaged; collect again" }
+    }
+    require_idle(job)?
+    if make_patch(job)?.sha256 != digest {
+        fail Fault { message: "the worker changed since the last collect; collect again" }
+    }
+    require_idle(job)?
+}
+
+pub fn close(name: str) -> Closed needs { Machine } fails { Fault } {
+    let config = load_config()?
+    open_job(name)?
+    let guard = job_lock(name, true)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let job = open_job(name)?
+    let result = "deleted"
+    if job.sandbox.is_none() && !find_sandbox(mut job, config)? {
+        result = "never created"
+    } else {
+        check_closable(job, config) catch {
+            Fault { message, gone } => {
+                if !gone { fail Fault { message } }
+                result = "already gone"
+            },
+        }
+    }
+    disconnect(mut job)?
+    if result == "deleted" {
+        // Checked again now that no local agent can reach the worker any more.
+        try {
+            check_closable(job, config)?
+            owned(job, config)?
+        } catch {
+            Fault { message, .. } => {
+                fail Fault { message: "$message (unlinked, not deleted; run: boat-pool reconnect $name)" }
+            },
+        }
+        // An ephemeral node also disappears by itself, only later.
+        if job.tailscale { worker(need(job.sandbox, "sandbox")?, "tailscale_logout", "{}", 60) ?? .Null }
+        boat(["delete", "--yes", need(job.sandbox, "sandbox")?], 300)?
+    }
+    job.phase = "closed"
+    job.error = .None
+    job.save()?
+    Closed { job: name.clone(), sandbox: job.sandbox.clone(), result, patch: job.patch.clone() }
+}

@@ -1,0 +1,115 @@
+/// Calls to the local `boat` and `t3` commands, and to the worker through `boat exec`.
+namespace boat_pool
+
+/// Runs a program with an exact argument list. `input` is written to its stdin.
+pub fn run(args: Vec<str>, seconds: u64, input: Option<str>) -> std.sys.Output
+    needs { std.sys.Process } fails { Fault } {
+    let cmd = std.sys.command(args[0])
+    for arg in args[1..args.len()] { std.sys.arg(mut cmd, arg) }
+    cmd.timeout_ns = seconds * 1_000_000_000
+    try {
+        if input is .Some(text) {
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            // A child that exits early reports that through its status.
+            child.write_all(text) ?? ()
+            return child.close()?
+        }
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { path: _, kind } => {
+            let name = args[0].clone()
+            fail Fault { message: "cannot run $name: $kind" }
+        },
+    }
+}
+
+pub fn succeeded(output: std.sys.Output) -> bool { output.status == .Code(0) }
+
+pub fn parse(text: str, what: str) -> std.json.Value fails { Fault } {
+    std.json.Value.parse(text) catch { _ => fail Fault { message: "$what did not return valid JSON" } }
+}
+
+pub fn text_at(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) { .Some(v) => v.as_str(), .None => .None }
+}
+
+pub fn number_at(value: std.json.Value, key: str) -> Option<f64> {
+    match value.get_view(key) { .Some(v) => v.as_f64(), .None => .None }
+}
+
+pub fn count_at(value: std.json.Value, key: str) -> Option<u64> {
+    match value.get_view(key) { .Some(v) => v.as_u64(), .None => .None }
+}
+
+pub fn true_at(value: std.json.Value, key: str) -> bool {
+    match value.get_view(key) { .Some(v) => v.as_bool() == .Some(true), .None => false }
+}
+
+/// Runs `boat --json --no-update ARGS` and returns its JSON object.
+pub fn boat(args: Vec<str>, seconds: u64) -> std.json.Value needs { std.sys.Process } fails { Fault } {
+    let full: Vec<str> = ["boat", "--json", "--no-update"]
+    for arg in args { full.push(arg.clone()) }
+    let output = run(full, seconds, .None)?
+    let verb = args[0].clone()
+    if !succeeded(output) {
+        let detail = output.stderr.trim().clone()
+        let gone = false
+        for line in output.stdout.lines() {
+            if (try std.json.Value.parse(line)) is .Ok(event) {
+                if text_at(event, "event") == .Some("error") {
+                    detail = text_at(event, "error") ?? ""
+                    gone = count_at(event, "status") == .Some(404)
+                }
+            }
+        }
+        fail Fault { message: "boat $verb failed: $detail", gone }
+    }
+    let value = parse(output.stdout, "boat $verb")?
+    if !value.is_object() { fail Fault { message: "boat $verb returned an unexpected result" } }
+    value
+}
+
+/// Quotes one argument for a POSIX shell.
+pub fn quote(text: str) -> str {
+    let escaped = text.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+/// Runs a shell command on a worker and returns its stdout when it succeeded.
+/// Failures never contain stdout, because it can hold a credential.
+pub fn remote(sandbox: str, command: str, seconds: u64) -> Result<str, str>
+    needs { std.sys.Process } fails { Fault } {
+    let output = run(["boat", "--json", "--no-update", "exec", "--timeout", "$seconds", sandbox.clone(), command.clone()],
+        seconds + 90, .None)?
+    let value = parse(output.stdout, "boat exec")?
+    if text_at(value, "event") == .Some("error") {
+        let detail = text_at(value, "error") ?? ""
+        fail Fault { message: "boat exec failed: $detail" }
+    }
+    let .Some(stdout) = text_at(value, "stdout") else { fail Fault { message: "boat exec returned no stdout" } }
+    if true_at(value, "timedOut") || true_at(value, "stdoutTruncated") {
+        fail Fault { message: "remote command timed out or its output is incomplete" }
+    }
+    if succeeded(output) && count_at(value, "exitCode") == .Some(0) { .Ok(stdout) } else { .Err(stdout) }
+}
+
+/// Runs one command of the worker script. `params` is a JSON object.
+pub fn worker(sandbox: str, verb: str, params: str, seconds: u64) -> std.json.Value
+    needs { std.sys.Process } fails { Fault } {
+    let script = quote(WORKER_SCRIPT)
+    let data = quote(params)
+    match remote(sandbox, "python3 -I -c $script $verb $data", seconds)? {
+        .Ok(stdout) => {
+            let value = parse(stdout, "worker $verb")?
+            if !value.is_object() || value.get_view("error").is_some() {
+                fail Fault { message: "worker $verb returned an unexpected result" }
+            }
+            value
+        },
+        .Err(stdout) => {
+            let value = parse(stdout, "worker $verb")?
+            let detail = text_at(value, "error") ?? "unknown error"
+            fail Fault { message: "worker $verb failed: $detail" }
+        },
+    }
+}

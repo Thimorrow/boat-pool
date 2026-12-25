@@ -1,0 +1,132 @@
+/// Optional connection through Tailscale. The OAuth credentials never leave this machine.
+namespace boat_pool
+
+priv struct Tailnet { id: str, secret: str, tailnet: str, tag: str }
+
+pub struct Node { pub host: str, pub ip: str }
+
+@derive(std.Json)
+priv struct UpParams { key: str, hostname: str }
+@derive(Copy, std.Json)
+priv struct ServeParams { port: u64 }
+
+/// True for text that needs no escaping inside double quotes.
+priv fn is_plain(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b <= ' ' || b > '~' || b == '"' || b == '\\' { return false } }
+    !text.is_empty()
+}
+
+priv fn settings(path: str) -> Tailnet needs { std.sys.Fs } fails { Fault } {
+    let found = Tailnet { id: "", secret: "", tailnet: "", tag: "tag:boat" }
+    for line in read_private(path)?.lines() {
+        let at = line.find("=") ?? 0
+        if at == 0 { continue }
+        let name = line[0..at].trim().clone()
+        let value = line[at + 1..line.len()].trim().clone()
+        // These values go into a curl configuration and into JSON.
+        if !is_plain(value) { fail Fault { message: "$name in $path has an unexpected format" } }
+        if name == "TS_CLIENT_ID" { found.id = value }
+        else if name == "TS_CLIENT_SECRET" { found.secret = value }
+        else if name == "TS_TAILNET_ID" { found.tailnet = value }
+        else if name == "TS_TAG" { found.tag = value }
+    }
+    if found.id.is_empty() || found.secret.is_empty() || found.tailnet.is_empty() {
+        fail Fault { message: "$path needs TS_CLIENT_ID, TS_CLIENT_SECRET and TS_TAILNET_ID" }
+    }
+    found
+}
+
+/// Posts to the Tailscale API. Secrets go through stdin, so that no process list shows them.
+priv fn post(path: str, options: str, field: str) -> str needs { std.sys.Process } fails { Fault } {
+    let output = run(["curl", "-q", "-sSf", "--max-time", "20", "-K", "-", "https://api.tailscale.com/api/v2/$path"], 30,
+        .Some(options.clone()))?
+    if !succeeded(output) {
+        let detail = output.stderr.trim().clone()
+        fail Fault { message: "Tailscale API: $detail" }
+    }
+    let value = text_at(parse(output.stdout, "Tailscale API")?, field) ?? ""
+    if !is_plain(value) { fail Fault { message: "Tailscale API returned no $field" } }
+    value
+}
+
+priv fn access_token(net: Tailnet) -> str needs { std.sys.Process } fails { Fault } {
+    post("oauth/token", "data = \"client_id=${net.id}\"\ndata = \"client_secret=${net.secret}\"\ndata = \"grant_type=client_credentials\"\ndata = \"scope=auth_keys\"\n",
+        "access_token")?
+}
+
+/// A key for one new ephemeral node, valid for five minutes.
+priv fn auth_key(net: Tailnet) -> str needs { std.sys.Process } fails { Fault } {
+    let token = access_token(net)?
+    let tag = net.tag.clone()
+    let body = r##"{"capabilities":{"devices":{"create":{"reusable":false,"ephemeral":true,"preauthorized":true,"tags":["@TAG@"]}}},"expirySeconds":300}"##
+        .replace("@TAG@", tag).replace("\"", "\\\"")
+    post("tailnet/-/keys", "header = \"Authorization: Bearer $token\"\nheader = \"Content-Type: application/json\"\ndata = \"$body\"\n",
+        "key")?
+}
+
+priv fn check_local(net: Tailnet) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    let program = std.sys.which("tailscale", .BinaryOnly) ?? "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    let output = run([program, "status", "--json"], 20, .None)?
+    let tailnet = ""
+    if succeeded(output) {
+        let status = parse(output.stdout, "tailscale status")?
+        if text_at(status, "BackendState") == .Some("Running") {
+            if status.get_view("CurrentTailnet") is .Some(current) { tailnet = text_at(current, "StableID") ?? "" }
+        }
+    }
+    if tailnet.is_empty() { fail Fault { message: "Tailscale is not connected on this machine" } }
+    if tailnet != net.tailnet { fail Fault { message: "this machine is in another tailnet than TS_TAILNET_ID" } }
+}
+
+/// Finds wrong settings before a worker is paid for.
+pub fn check_tailnet(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    let net = settings(path)?
+    check_local(net)?
+    let _ = access_token(net)?
+}
+
+/// Brings the worker into the tailnet. Safe to repeat.
+pub fn join_tailnet(job: Job, sandbox: str, path: str) -> Node needs { Machine } fails { Fault } {
+    let net = settings(path)?
+    check_local(net)?
+    let installed = worker(sandbox, "tailscale_install", "{}", 180)?
+    if !true_at(installed, "running") {
+        boat(["exec", "--detach", sandbox.clone(),
+            "umask 077; cd ~/.local/boat-ts && exec ./tailscaled --tun=userspace-networking --state=mem: --socket=$$HOME/.local/boat-ts/tailscaled.sock > daemon.log 2>&1"], 120)?
+    }
+    let name = "boat-${job.job}"
+    if !true_at(worker(sandbox, "tailscale_signed_in", "{}", 60)?, "signed_in") {
+        // Only this one-time key reaches the worker, as a file that is removed after use.
+        let suffix = hex_id(8)?
+        let dir = job_dir(job.job)?
+        let local = "$dir/key-$suffix"
+        let distant = "/tmp/boat-pool-key-$suffix"
+        write_private(local, auth_key(net)?)?
+        defer std.sys.Fs.remove(local) ?? ()
+        boat(["files", "put", sandbox.clone(), local.clone(), distant.clone()], 120)?
+        worker(sandbox, "tailscale_up", std.json.encode(UpParams { key: distant, hostname: name.clone() }), 90)?
+    }
+    let node = worker(sandbox, "tailscale_serve", std.json.encode(ServeParams { port: REMOTE_PORT }), 60)?
+    if text_at(node, "tailnet") != .Some(net.tailnet.clone()) {
+        worker(sandbox, "tailscale_logout", "{}", 60)?
+        fail Fault { message: "the OAuth client belongs to another tailnet than TS_TAILNET_ID" }
+    }
+    let full = (text_at(node, "name") ?? "").lower()
+    let host = if full.ends_with(".") { full[0..full.len() - 1].clone() } else { full.clone() }
+    if !is_name(host, ".-") || !host.starts_with(name) || !host.ends_with(".ts.net") {
+        fail Fault { message: "the worker has an unexpected tailnet name; is MagicDNS enabled?" }
+    }
+    Node { host, ip: text_at(node, "ip") ?? "" }
+}
+
+/// Waits until this machine reaches T3 at the address, and at the tailnet IP of the worker.
+pub fn wait_reachable(url: str, ip: str) needs { std.sys.Clock, std.sys.Process } fails { Fault } {
+    let limit = deadline(45)
+    while std.sys.Clock.now() < limit {
+        let output = run(["curl", "-q", "-s", "--noproxy", "*", "--max-time", "3", "-o", "/dev/null",
+            "-w", "%{http_code} %{remote_ip}", url.clone()], 10, .None)?
+        if output.stdout.trim() == "200 $ip" { return }
+        sleep_ms(500)
+    }
+    fail Fault { message: "T3 is not reachable through Tailscale; check MagicDNS and the access rules for TCP port $REMOTE_PORT" }
+}

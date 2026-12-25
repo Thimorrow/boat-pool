@@ -1,0 +1,346 @@
+/// The program that runs on a worker, sent as source text to `python3 -I -c`.
+namespace boat_pool
+
+pub const WORKER_SCRIPT: str = r##""""Runs on the worker, sent as source text to `python3 -I -c`.
+
+Self-contained on purpose: standard library only, no package imports.
+Usage: worker.py COMMAND JSON_PARAMS. Prints one JSON object.
+"""
+
+import base64
+import datetime
+import hashlib
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+TERMINAL = {"completed", "failed", "cancelled", "canceled", "interrupted", "superseded"}
+GITLINK = b"160000"
+REPO_VARIABLES = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_DIFF_OPTS",
+                  "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"}
+
+
+class WorkerError(Exception):
+    pass
+
+
+def git(cwd, *args, index=None, data=None, stdout=subprocess.PIPE, check=True):
+    # Repository-selecting variables must never redirect us to another repository.
+    env = {k: v for k, v in os.environ.items() if k not in REPO_VARIABLES}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["LC_ALL"] = "C"
+    if index:
+        env["GIT_INDEX_FILE"] = str(index)
+    result = subprocess.run(["git", *args], cwd=cwd, env=env, input=data,
+                            stdout=stdout, stderr=subprocess.PIPE)
+    if check and result.returncode:
+        detail = result.stderr.decode(errors="replace").strip()[-600:]
+        raise WorkerError(f"git {args[0]} failed: {detail}")
+    return result
+
+
+def text(result):
+    return result.stdout.decode().strip()
+
+
+def job_state(job):
+    path = Path.home() / ".boat-pool" / job
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def enable_antigravity():
+    """T3 needs an explicit instance, and its own path to the sign-in of the template."""
+    data = Path.home() / ".t3" / "userdata"
+    data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    settings = data / "settings.json"
+    value = json.loads(settings.read_text()) if settings.exists() else {}
+    value.setdefault("providerInstances", {}).setdefault(
+        "antigravity", {"driver": "antigravity", "displayName": "Antigravity", "enabled": True})
+    settings.write_text(json.dumps(value))
+    token = Path.home() / ".gemini/antigravity-cli/antigravity-oauth-token"
+    # T3 names the profile directory after the hash of the instance ID.
+    profile = data / "providers/antigravity" / hashlib.sha256(b"antigravity").hexdigest() / "antigravity-acp"
+    if token.is_file() and not os.path.lexists(profile / token.name):
+        profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (profile / token.name).symlink_to(token)
+
+
+def checkout(job, name, origin, sha, provider=None):
+    """Idempotently create the pinned checkout. Nothing has used it before this succeeds."""
+    path = Path.home() / "boat-pool" / job / name
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    git(path, "init", "-q")
+    if origin is None:
+        if git(path, "rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0:
+            raise WorkerError("scratch repository already has commits")
+        base = text(git(path, "hash-object", "-w", "-t", "tree", "--stdin", data=b""))
+    else:
+        if git(path, "remote", "get-url", "origin", check=False).returncode:
+            git(path, "remote", "add", "origin", origin)
+        if text(git(path, "config", "--get", "remote.origin.url")) != origin:
+            raise WorkerError("checkout has an unexpected origin")
+        git(path, "fetch", "-q", "--no-tags", "--depth", "1", "origin", sha)
+        git(path, "-c", "checkout.workers=0", "checkout", "-q", "--detach", sha)
+        base = text(git(path, "rev-parse", "--verify", "HEAD^{commit}"))
+        if base != sha:
+            raise WorkerError(f"checkout is at {base}, expected {sha}")
+    if git(path, "status", "--porcelain", "--untracked-files=all").stdout:
+        raise WorkerError("new checkout is not clean")
+    if provider == "antigravity":
+        enable_antigravity()
+    return {"checkout": str(path), "base": base, "state": str(job_state(job))}
+
+
+def probe(job, path, port, environment=None):
+    """Report whether the T3 server that we launched is the one on the port."""
+    alive = False
+    try:
+        pid = int((job_state(job) / "t3.pid").read_text())
+        alive = os.readlink(f"/proc/{pid}/cwd") == os.path.realpath(path)
+    except (OSError, ValueError):
+        pass
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()
+        listening = True
+    except OSError:
+        listening = False
+    # Boat can move a live process to a retired mount during hydration.
+    # After pairing, verify the saved T3 identity even if the cwd still matches.
+    if listening and environment:
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            conn.request("GET", "/.well-known/t3/environment")
+            response = conn.getresponse()
+            info = json.loads(response.read(65536)) if response.status == 200 else {}
+            alive = isinstance(info, dict) and info.get("environmentId") == environment
+        except (OSError, ValueError, http.client.HTTPException):
+            alive = False
+        finally:
+            conn.close()
+    if alive:
+        return {"server": "running" if listening else "starting"}
+    return {"server": "foreign" if listening else "stopped"}
+
+
+def holds_sleep_lock(process):
+    """T3 keeps the machine awake with systemd-inhibit and a sleeping child. That is not work."""
+    for _ in range(3):
+        name = (process / "comm").read_text().strip()
+        if name == "systemd-inhibit":
+            return b"--who=T3 Code" in (process / "cmdline").read_bytes()
+        if name not in ("sleep", "sh"):
+            return False
+        process = process.parent / (process / "stat").read_text().rsplit(")", 1)[1].split()[1]
+    return False
+
+
+def busy_processes(job):
+    """Names of processes in the checkout, other than T3 and waiting agents."""
+    try:
+        server = (job_state(job) / "t3.pid").read_text().strip()
+    except OSError:
+        server = ""
+    names = set()
+    for process in Path("/proc").glob("[0-9]*"):
+        try:
+            if process.stat().st_uid != os.getuid() or process.name in (server, str(os.getpid())):
+                continue
+            name = (process / "comm").read_text().strip()
+            # Not an exact path: Boat can move a live process to a retired mount.
+            if (f"/boat-pool/{job}/" in os.readlink(process / "cwd") + "/"
+                    and name not in ("t3", "t3-resource-mon", "agy", "codex", "claude")
+                    and not holds_sleep_lock(process)):
+                names.add(name)
+        except (OSError, ValueError, IndexError):
+            pass
+    return sorted(names)
+
+
+def activity(job):
+    """Report unfinished T3 work. An unknown status counts as active."""
+    db = Path.home() / ".t3" / "userdata" / "statev2.sqlite"
+    if not db.is_file():
+        raise WorkerError("T3 state database is missing")
+    con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=10)
+    try:
+        statuses = [r[0] for table in ("runs", "provider_turns", "run_attempts")
+                    for r in con.execute(f"SELECT status FROM orchestration_v2_projection_{table}")]
+        latest = con.execute("SELECT max(completed_at) FROM orchestration_v2_projection_runs").fetchone()[0]
+        workflows = con.execute("SELECT count(*) FROM workflow_runs WHERE ended_at IS NULL").fetchone()[0]
+    finally:
+        con.close()
+    recent = bool(latest) and time.time() - datetime.datetime.fromisoformat(latest).timestamp() < 300
+    return {"active": sum(s not in TERMINAL for s in statuses) + workflows,
+            "processes": busy_processes(job), "recent": recent}
+
+
+def build_index(path, base, index):
+    """Stage the whole work tree in a temporary index, without touching the real one."""
+    git(path, "read-tree", base, index=index)
+    git(path, "add", "-A", "--", ".", index=index)
+    # Files that were force-added are in the real index although they are ignored.
+    extra = []
+    for raw in git(path, "ls-files", "-z").stdout.split(b"\0"):
+        if not raw:
+            continue
+        full = Path(path, os.fsdecode(raw))
+        linked = any(p.is_symlink() for p in full.parents if p.is_relative_to(path) and p != Path(path))
+        if not linked and (full.is_symlink() or full.is_file()):
+            extra.append(raw)
+    if extra:
+        git(path, "update-index", "--add", "-z", "--stdin", index=index, data=b"\0".join(extra) + b"\0")
+    # A nested repository would be recorded only as a commit ID and its files lost.
+    for entry in git(path, "ls-files", "-s", "-z", index=index).stdout.split(b"\0"):
+        if entry.startswith(GITLINK):
+            name = os.fsdecode(entry.split(b"\t", 1)[1])
+            if os.path.lexists(Path(path, name, ".git")):
+                raise WorkerError(f"nested git repository cannot be collected: {name}")
+
+
+def patch(job, path, base):
+    state = job_state(job)
+    if os.path.realpath(text(git(path, "rev-parse", "--show-toplevel"))) != os.path.realpath(path):
+        raise WorkerError("checkout is not its own git repository")
+    # Fixed options, so that the same tree always gives the same bytes.
+    options = ["-c", "core.quotePath=true", "-c", "diff.noprefix=false",
+               "-c", "diff.mnemonicPrefix=false", "-c", "diff.orderFile=/dev/null",
+               "-c", "diff.interHunkContext=0", "-c", "diff.suppressBlankEmpty=false",
+               "-c", "diff.indentHeuristic=true"]
+    with tempfile.TemporaryDirectory(dir=state) as tmp:
+        index, out = Path(tmp, "index"), Path(tmp, "patch")
+        build_index(path, base, index)
+        with out.open("wb") as handle:
+            git(path, *options, "diff", "--cached", "--binary", "--full-index", "--no-renames",
+                "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--unified=3",
+                "--diff-algorithm=myers", "--src-prefix=a/", "--dst-prefix=b/",
+                "--ignore-submodules=none", base, "--", index=index, stdout=handle)
+        with out.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest() if hasattr(
+                hashlib, "file_digest") else hashlib.sha256(handle.read()).hexdigest()
+        size = out.stat().st_size
+        os.replace(out, state / "patch")
+    return {"sha256": digest, "size": size}
+
+
+def read(job, offset, length):
+    with (job_state(job) / "patch").open("rb") as handle:
+        handle.seek(offset)
+        return {"data": base64.b64encode(handle.read(length)).decode()}
+
+
+# Tailscale runs in user space, with its state only in memory. A template can already hold the binaries.
+TAILSCALE_VERSION = "1.106.6"
+TAILSCALE_SHA256 = "c5913f5e0ffe507759df6bdc318c6668b808dd798dd48ccdb085403c3b702eb7"
+TAILSCALE_BINARIES = ("tailscale", "tailscaled")
+
+
+def tailscale(*args, check=True, seconds=60):
+    home = Path.home() / ".local/boat-ts"
+    result = subprocess.run([home / "tailscale", f"--socket={home}/tailscaled.sock", *args],
+                            capture_output=True, text=True, timeout=seconds)
+    if check and result.returncode:
+        raise WorkerError(f"tailscale {args[0]} failed: {result.stderr.strip()[-300:]}")
+    return result
+
+
+def tailscale_install():
+    """Install verified binaries, and report whether the daemon already runs."""
+    home = Path.home() / ".local/boat-ts"
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    sums = home / "binaries.sha256"
+    def current():
+        return "".join(f"{hashlib.sha256((home / n).read_bytes()).hexdigest()}  {n}\n" for n in TAILSCALE_BINARIES)
+    try:
+        installed = sums.read_text() == current()
+    except OSError:
+        installed = False
+    if not installed:
+        if os.uname().machine != "x86_64":
+            raise WorkerError("Tailscale can be installed only on x86_64 workers")
+        name = f"tailscale_{TAILSCALE_VERSION}_amd64"
+        with tempfile.TemporaryFile() as archive:
+            with urllib.request.urlopen(f"https://pkgs.tailscale.com/stable/{name}.tgz", timeout=60) as response:
+                data = response.read()
+            if hashlib.sha256(data).hexdigest() != TAILSCALE_SHA256:
+                raise WorkerError("the Tailscale download has a wrong checksum")
+            archive.write(data)
+            archive.seek(0)
+            with tarfile.open(fileobj=archive) as tar:
+                for binary in TAILSCALE_BINARIES:
+                    (home / binary).unlink(missing_ok=True)
+                    (home / binary).write_bytes(tar.extractfile(f"{name}/{binary}").read())
+                    (home / binary).chmod(0o700)
+        sums.write_text(current())
+    return {"running": tailscale("status", "--json", check=False).returncode == 0}
+
+
+def tailscale_signed_in():
+    for _ in range(100):
+        status = tailscale("status", "--json", check=False)
+        if status.returncode == 0:
+            state = json.loads(status.stdout).get("BackendState")
+            if state in ("Running", "NeedsLogin"):
+                return {"signed_in": state == "Running"}
+        time.sleep(0.1)
+    raise WorkerError("tailscaled did not start")
+
+
+def tailscale_up(key, hostname):
+    path = Path(key)
+    try:
+        path.chmod(0o600)
+        tailscale("up", f"--auth-key=file:{path}", "--accept-dns=false", "--accept-routes=false",
+                  f"--hostname={hostname}", "--timeout=45s")
+    finally:
+        path.unlink(missing_ok=True)
+    return {}
+
+
+def tailscale_serve(port):
+    tailscale("serve", "--bg", f"--tcp={port}", f"tcp://127.0.0.1:{port}")
+    status = json.loads(tailscale("status", "--json").stdout)
+    return {"tailnet": status["CurrentTailnet"]["StableID"], "name": status["Self"]["DNSName"],
+            "ip": tailscale("ip", "-4").stdout.strip()}
+
+
+def tailscale_logout():
+    tailscale("logout")
+    return {}
+
+
+def template_check():
+    home = Path.home()
+    if not os.access(home / ".local/bin/t3", os.X_OK):
+        raise WorkerError("the template has no ~/.local/bin/t3")
+    if (home / ".t3/userdata/statev2.sqlite").exists():
+        raise WorkerError("the template contains T3 state")
+    return {}
+
+
+COMMANDS = {f.__name__: f for f in (checkout, probe, activity, patch, read, tailscale_install, tailscale_signed_in,
+                                    tailscale_up, tailscale_serve, tailscale_logout, template_check)}
+
+
+def main():
+    try:
+        result = COMMANDS[sys.argv[1]](**json.loads(sys.argv[2]))
+    except (WorkerError, OSError, ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+        result = {"error": str(error)}
+    print(json.dumps(result))
+    return 1 if "error" in result else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"##

@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Offline stand-in for T3 Code on a worker."""
+import http.server, json, os, sqlite3, sys
+from pathlib import Path
+
+if sys.argv[1:3] == ["auth", "pairing"]:
+    print(json.dumps({"credential": "SECRET-CREDENTIAL"})); raise SystemExit
+data = Path.home() / ".t3/userdata"; data.mkdir(parents=True, exist_ok=True)
+con = sqlite3.connect(data / "statev2.sqlite")
+con.execute("CREATE TABLE IF NOT EXISTS orchestration_v2_projection_runs (status TEXT, completed_at TEXT)")
+con.execute("CREATE TABLE IF NOT EXISTS orchestration_v2_projection_provider_turns (status TEXT)")
+con.execute("CREATE TABLE IF NOT EXISTS orchestration_v2_projection_run_attempts (status TEXT)")
+con.execute("CREATE TABLE IF NOT EXISTS workflow_runs (ended_at TEXT)")
+con.commit(); con.close()
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/.well-known/t3/environment":
+            self.send_response(200); self.end_headers()
+            self.wfile.write(json.dumps({"environmentId": os.environ["FAKE_ENV_ID"]}).encode())
+            return
+        assert self.path == "/fake-id"
+        self.send_response(200); self.end_headers()
+        self.wfile.write(os.environ["FAKE_ENV_ID"].encode())
+    def log_message(self, *a): pass
+port = int(sys.argv[sys.argv.index("--port") + 1])
+http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

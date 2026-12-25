@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Offline stand-in for the Tailscale API and for reaching a worker through the tailnet."""
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+assert args[0] == "-q" and "SECRET" not in " ".join(args)
+url = args[-1]
+if url.startswith("http://boat-job-"): print("200 100.64.0.9", end=""); raise SystemExit
+config = sys.stdin.read()
+with Path(os.environ["FAKE_ROOT"], "calls").open("a") as f: f.write(json.dumps(["curl", url]) + "\n")
+if url.endswith("/oauth/token"):
+    assert 'data = "client_id=id"' in config and 'data = "client_secret=SECRET"' in config
+    print(json.dumps({"access_token": "token-SECRET" + "x" * 300}))
+else:
+    assert url.endswith("/tailnet/-/keys") and "Authorization: Bearer token-SECRET" in config
+    # curl removes the backslashes inside a quoted value.
+    body = json.loads(config.splitlines()[-1].removeprefix('data = "')[:-1].replace('\\"', '"'))
+    create = body["capabilities"]["devices"]["create"]
+    assert create == {"reusable": False, "ephemeral": True, "preauthorized": True, "tags": ["tag:boat"]}
+    print(json.dumps({"key": "tskey-SECRET"}))

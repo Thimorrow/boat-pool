@@ -1,0 +1,107 @@
+/// Runs `boat-pool sweep` every minute with launchd or systemd.
+namespace boat_pool
+
+priv const LABEL: str = "boat-pool.sweep"
+
+@derive(std.Json)
+pub struct Service { pub service: str, pub result: str }
+
+priv fn must(args: Vec<str>) needs { std.sys.Process } fails { Fault } {
+    let output = run(args, 60, .None)?
+    if !succeeded(output) {
+        let name = args[0].clone()
+        let detail = output.stderr.trim().clone()
+        fail Fault { message: "$name failed: $detail" }
+    }
+}
+
+/// The variables that a background process needs to find the same programs and files.
+priv fn environment() -> Vec<(str, str)> needs { std.sys.Env } fails { Fault } {
+    let found: Vec<(str, str)> = []
+    for name in ["PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME"] {
+        if std.sys.Env.var(name) is .Some(value) {
+            if value.contains("\n") || value.contains("\"") { fail Fault { message: "$name has unsupported characters" } }
+            found.push((name.clone(), value.clone()))
+        }
+    }
+    found
+}
+
+priv fn xml(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+priv fn unit(text: str) -> str { text.replace("\\", "\\\\").replace("%", "%%") }
+
+priv fn plist(program: str, log: str) -> str needs { std.sys.Env } fails { Fault } {
+    let vars = ""
+    for (name, value) in environment()? {
+        let safe = xml(value)
+        vars.push("<key>$name</key><string>$safe</string>")
+    }
+    let path = xml(program)
+    let out = xml(log)
+    """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$LABEL</string>
+<key>ProgramArguments</key><array><string>$path</string><string>sweep</string></array>
+<key>EnvironmentVariables</key><dict>$vars</dict>
+<key>ProcessType</key><string>Background</string>
+<key>RunAtLoad</key><true/>
+<key>StartInterval</key><integer>60</integer>
+<key>StandardOutPath</key><string>$out</string>
+<key>StandardErrorPath</key><string>$out</string>
+</dict></plist>
+"""
+}
+
+pub fn service(install: bool) -> Service needs { Machine } fails { Fault } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { fail Fault { message: "HOME is not set to an absolute path" } }
+    if install { load_config()? }
+    let root = state_dir()?
+    let log = "$root/sweep.log"
+    // A wrapper script that sets up the environment can name itself here.
+    let program = std.sys.Env.var("BOAT_POOL_PROGRAM") ?? self_path()?
+    if !program.starts_with("/") { fail Fault { message: "BOAT_POOL_PROGRAM must be an absolute path" } }
+    let mac = run(["uname", "-s"], 10, .None)?.stdout.trim() == "Darwin"
+    let dir = if mac { "$home/Library/LaunchAgents" } else {
+        let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+        "$config/systemd/user"
+    }
+    let file = if mac { "$dir/$LABEL.plist" } else { "$dir/$LABEL.timer" }
+    if install {
+        private_dir(root)?
+        std.sys.Fs.make_dir_all(dir) catch { _ => fail Fault { message: "cannot create $dir" } }
+    }
+    if mac {
+        let user = run(["id", "-u"], 10, .None)?.stdout.trim().clone()
+        // Fails when it is not loaded, which is fine.
+        run(["launchctl", "bootout", "gui/$user/$LABEL"], 60, .None)?
+        if install {
+            write_private(file, plist(program, log)?)?
+            must(["launchctl", "bootstrap", "gui/$user", file.clone()])?
+        } else {
+            std.sys.Fs.remove(file) ?? ()
+        }
+    } else if install {
+        let command = unit(program)
+        let vars = ""
+        for (name, value) in environment()? {
+            let safe = unit(value)
+            vars.push("Environment=\"$name=$safe\"\n")
+        }
+        let out = unit(log)
+        write_private("$dir/$LABEL.service",
+            "[Unit]\nDescription=Pause idle boat-pool workers\n\n[Service]\nType=oneshot\n${vars}ExecStart=\"$command\" sweep\nStandardOutput=append:$out\nStandardError=append:$out\n")?
+        write_private(file,
+            "[Unit]\nDescription=Pause idle boat-pool workers\n\n[Timer]\nOnActiveSec=5\nOnUnitInactiveSec=60\n\n[Install]\nWantedBy=timers.target\n")?
+        must(["systemctl", "--user", "daemon-reload"])?
+        must(["systemctl", "--user", "enable", "--now", "$LABEL.timer"])?
+    } else {
+        run(["systemctl", "--user", "disable", "--now", "$LABEL.timer"], 60, .None)?
+        std.sys.Fs.remove(file) ?? ()
+        std.sys.Fs.remove("$dir/$LABEL.service") ?? ()
+        must(["systemctl", "--user", "daemon-reload"])?
+    }
+    Service { service: file, result: if install { "installed" } else { "removed" } }
+}

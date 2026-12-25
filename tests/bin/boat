@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Offline stand-in for the Boat CLI. Each sandbox is a directory used as HOME."""
+import datetime, hashlib, http.server, json, os, shutil, signal, subprocess, sys, urllib.request
+from pathlib import Path
+
+root = Path(os.environ["FAKE_ROOT"])
+args = sys.argv[1:]
+assert [args.pop(0), args.pop(0)] == ["--json", "--no-update"]
+cmd = args.pop(0)
+with (root / "calls").open("a") as f:
+    f.write(json.dumps([cmd, *args]) + "\n")
+
+def out(value, code=0):
+    print(json.dumps(value)); raise SystemExit(code)
+def box(name):
+    p = root / name / "box.json"
+    if not p.exists(): out({"event": "error", "error": "not found", "status": 404}, 1)
+    return json.loads(p.read_text())
+def save(name, value): (root / name / "box.json").write_text(json.dumps(value))
+def option(name): return args[args.index(name) + 1]
+def labels(): return dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "--label")
+
+if cmd == "env":
+    assert args == ["list"]
+    out({"environments": json.loads((root / "environments.json").read_text())})
+if cmd == "limits":
+    out(json.loads((root / "limits.json").read_text()))
+if cmd == "fork":
+    import socket
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    name = f"bx_{port}"
+    bindir = root / name / ".local/bin"; bindir.mkdir(parents=True)
+    (bindir / "t3").symlink_to(Path(__file__).with_name("worker-t3"))
+    shutil.copytree(Path(__file__).parent.parent / "boat-ts", root / name / ".local/boat-ts")
+    ts = root / name / ".local/boat-ts"
+    (ts / "binaries.sha256").write_text("".join(
+        f"{hashlib.sha256((ts / n).read_bytes()).hexdigest()}  {n}\n" for n in ("tailscale", "tailscaled")))
+    save(name, {"id": name, "state": "starting", "labels": labels(), "port": port, "environment": option("--environment")})
+    if (root / "lose-reply").exists(): out({"event": "error", "error": "network", "status": None}, 1)
+    out({"id": name, "status": "forking"})
+if cmd == "list":
+    boxes = [json.loads(p.read_text()) for p in root.glob("bx_*/box.json")]
+    out({"sandboxes": [b for b in boxes if labels().items() <= b["labels"].items()]})
+if cmd == "info":
+    b = box(args[0])
+    if b["state"] == "starting": save(args[0], {**b, "state": "ready"})
+    out({"ok": True, "sandbox": b})
+if cmd == "delete":
+    assert args[0] == "--yes"; box(args[1]); (root / args[1] / "box.json").unlink(); out({"ok": True})
+if cmd == "extend": out({"ok": True, "id": box(args[0])["id"]})
+if cmd == "stop":
+    b = box(args[0])
+    for pid in (root / args[0] / "pids").read_text().split() if (root / args[0] / "pids").exists() else []:
+        try: os.killpg(int(pid), signal.SIGKILL)
+        except ProcessLookupError: pass
+    (root / args[0] / ".local/boat-ts/state.json").unlink(missing_ok=True)
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    save(args[0], {**b, "state": "archived", "stoppedAt": now, "snapshotVerifiedAt": now, "stop": {"status": "completed"}})
+    out({"ok": True})
+if cmd == "resume":
+    b = box(args[0]); assert b["state"] == "archived"
+    save(args[0], {**b, "state": "ready"}); out({"ok": True})
+if cmd == "files":
+    assert args[0] == "put"; box(args[1]); shutil.copy(args[2], args[3]); out({"ok": True})
+if cmd == "exec":
+    if box(args[-2])["state"] != "ready": out({"event": "error", "error": "not running", "status": 409}, 1)
+    detach = "--detach" in args
+    name, command = args[-2:]
+    port = str(box(name)["port"])
+    env = {**os.environ, "HOME": str(root / name), "FAKE_ENV_ID": "env-" + ("same" if (root / "same-id").exists() else name)}
+    command = command.replace("--port 3773", "--port " + port).replace('"port":3773', '"port":' + port)
+    if sys.platform == "darwin":
+        # The real worker is Linux. Emulate its /proc/PID/cwd lookup on macOS.
+        command = command.replace('os.readlink(f"/proc/{pid}/cwd")',
+            'subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], text=True, capture_output=True).stdout.strip().split(chr(10))[-1][1:]')
+    if detach:
+        p = subprocess.Popen(["bash", "-c", command], env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for pids in (root / "pids", root / name / "pids"):
+            with pids.open("a") as f: f.write(f"{p.pid}\n")
+        out({"processId": p.pid})
+    p = subprocess.run(["bash", "-c", command], env=env, capture_output=True, text=True)
+    if (root / "corrupt").exists() and '"data"' in p.stdout:
+        p.stdout = json.dumps({"data": "AAAA"})
+    out({"exitCode": p.returncode, "stdout": p.stdout, "stderr": p.stderr, "timedOut": False}, p.returncode)
+if cmd == "forward":
+    port = box(args[0])["port"]
+    assert option("--bind") == "127.0.0.1" and option("--remote") == "3773"
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            try: data = urllib.request.urlopen(f"http://127.0.0.1:{port}{self.path}").read()
+            except OSError: return self.send_error(502)
+            self.send_response(200); self.end_headers(); self.wfile.write(data)
+        def log_message(self, *a): pass
+    http.server.ThreadingHTTPServer(("127.0.0.1", int(option("--local"))), Proxy).serve_forever()
+raise SystemExit(f"unexpected command {cmd}")

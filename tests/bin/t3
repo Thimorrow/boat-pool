@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Offline stand-in for the local T3 Code CLI."""
+import json, os, sys, urllib.request
+from pathlib import Path
+
+store = Path(os.environ["FAKE_ROOT"], "links.json")
+links = json.loads(store.read_text()) if store.exists() else []
+args = sys.argv[1:]
+assert args.pop(0) == "environment"
+if args[0] == "list": print(json.dumps(links)); raise SystemExit
+if args[0] == "link":
+    assert args[1:4] == ["--from", "-", "--access"]
+    url, credential = sys.stdin.read().split()
+    assert credential == "SECRET-CREDENTIAL"
+    address = url
+    if ".ts.net:3773" in url:  # find the worker with this tailnet name
+        for state in store.parent.glob("*/.local/boat-ts/state.json"):
+            node = json.loads(state.read_text())
+            if node["name"] in url: address = f"http://127.0.0.1:{node['port']}"
+    found = urllib.request.urlopen(address + "/fake-id").read().decode()
+    if found not in [e["environmentId"] for e in links]:  # existing links are left as they are
+        links.append({"label": "worker", "urls": [url + "/"], "access": args[4], "status": "online",
+                      "environmentId": found})
+elif args[0] == "unlink": links = [e for e in links if e["environmentId"] != args[1]]
+store.write_text(json.dumps(links))

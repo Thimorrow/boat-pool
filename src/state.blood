@@ -1,0 +1,262 @@
+/// Private local configuration and job records.
+namespace boat_pool
+
+/// An expected failure with a message for the user.
+@derive(Eq)
+pub struct Fault {
+    pub message: str
+    /// Boat answered that the sandbox does not exist.
+    pub gone: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Config {
+    pub template: str
+    pub environment: str
+    pub pool: str
+    /// What agents on this machine may do on a worker, as in `t3 environment link --access`.
+    pub access: str = "approval-required"
+    /// Path of a private file with Tailscale OAuth credentials. Without it, workers use a port forward.
+    pub tailscale: Option<str> = .None
+    /// Boat environments for single repositories. All others use `environment`.
+    pub environments: Vec<RepoEnvironment> = []
+}
+
+@derive(Eq, std.Json)
+pub struct RepoEnvironment { pub repo: str, pub environment: str }
+
+pub const ACCESS: str = "read-only, approval-required, auto-accept-edits, auto, full-access"
+
+@derive(std.Json)
+pub struct Job {
+    pub job: str
+    pub pool: str
+    pub provider: str
+    pub repo: str
+    pub sha: str
+    pub created: str
+    pub phase: str
+    pub error: Option<str>
+    pub sandbox: Option<str>
+    pub checkout: Option<str>
+    pub base: Option<str>
+    pub remote_state: Option<str>
+    /// T3 may have run on the worker, so it can hold agent work.
+    pub launched: bool = false
+    pub port: Option<u64>
+    pub tunnel_pid: Option<u64>
+    /// A link to our own address was requested, so an entry with it is ours.
+    pub linking: bool = false
+    pub environment: Option<str>
+    pub patch: Option<str>
+    pub patch_sha256: Option<str>
+    pub patch_size: Option<u64>
+    /// Set only by `collect`. An automatic patch with other contents clears it.
+    pub collected: Option<str>
+    /// When the job was last seen in use.
+    pub active: str = ""
+    /// The worker is reached through Tailscale, at `host`.
+    pub tailscale: bool = false
+    pub host: Option<str> = .None
+    /// Set only in the output of `status`.
+    @std.Json(omit_empty)
+    pub sandbox_state: Option<str>
+    @std.Json(omit_empty)
+    pub tunnel: Option<bool>
+    @std.Json(omit_empty)
+    pub linked: Option<bool>
+}
+
+// Modes 0700 and 0600; Blood has no octal literals.
+priv const DIR_MODE: u32 = 448
+priv const FILE_MODE: u32 = 384
+
+pub fn hex_id(bytes: u64) -> str needs { std.sys.Random } fails { Fault } {
+    let raw = std.sys.Random.bytes(bytes) catch { _ => fail Fault { message: "no system randomness" } }
+    std.enc.hex_str(raw)
+}
+
+pub fn now_text() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn root(variable: str, fallback: str) -> str needs { std.sys.Env } fails { Fault } {
+    if std.sys.Env.var(variable) is .Some(value) {
+        if value.starts_with("/") { return std.path.join(value, "boat-pool") }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { fail Fault { message: "HOME is not set to an absolute path" } }
+    std.path.join(home, "$fallback/boat-pool")
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } fails { Fault } { root("XDG_CONFIG_HOME", ".config")? }
+pub fn state_dir() -> str needs { std.sys.Env } fails { Fault } { root("XDG_STATE_HOME", ".local/state")? }
+pub fn job_dir(job: str) -> str needs { std.sys.Env } fails { Fault } {
+    let root = state_dir()?
+    "$root/jobs/$job"
+}
+
+/// Creates `path` with mode 0700, or refuses an existing directory that others can use.
+pub fn private_dir(path: str) needs { std.sys.Fs } fails { Fault } {
+    try {
+        if !std.sys.Fs.exists(path)? {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+            std.sys.Fs.create_dir_mode(path, DIR_MODE)?
+        }
+        let stat = std.sys.Fs.stat(path)?
+        if !(stat.kind is .Dir) || stat.mode.to_u64() % 64 != 0 {
+            fail Fault { message: "$path must be a directory with mode 0700" }
+        }
+    } catch {
+        std.sys.IoError { path: at, kind } => fail Fault { message: "$at: $kind" },
+        Fault { message, gone } => fail Fault { message, gone },
+    }
+}
+
+/// Replaces a file atomically, with mode 0600.
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } fails { Fault } {
+    let suffix = hex_id(8)?
+    let temporary = "$path.tmp-$suffix"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, FILE_MODE)?
+        errdefer std.sys.Fs.remove(temporary) ?? ()
+        {
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, bytes)?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        std.sys.Fs.rename(temporary, path)?
+    } catch {
+        std.sys.IoError { path: at, kind } => fail Fault { message: "$at: $kind" },
+    }
+}
+
+/// Creates an empty private file for a child process to append to.
+pub fn create_private(path: str) needs { std.sys.Fs, std.sys.Random } fails { Fault } {
+    write_private(path, "")?
+}
+
+priv fn read_json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { Fault } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Fault { message: "cannot read $path" } }
+    std.json.decode<T>(text) catch { _ => fail Fault { message: "invalid contents in $path" } }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.exists(path) catch { _ => fail Fault { message: "cannot access $path" } }
+}
+
+/// True for ASCII letters, digits and the characters in `extra`, starting with a letter or digit.
+pub fn is_name(text: str, extra: str) -> bool {
+    if text.is_empty() || text.len() > 128 || extra.contains(text[0..text.floor_char_boundary(1)]) { return false }
+    for b in std.bytes.of_str(text) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !plain && !std.bytes.of_str(extra).contains(b) { return false }
+    }
+    true
+}
+
+/// True when an RFC 3339 time is at least `seconds` ago, or missing.
+pub fn older_than(text: str, seconds: i64) -> bool needs { std.sys.Clock } {
+    let then = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => return true }
+    let limit = std.time.add(then, std.time.seconds(seconds)) catch { std.Overflow { .. } => return false }
+    limit <= std.sys.Clock.wall()
+}
+
+/// Reads a file that only its owner can access.
+pub fn read_private(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let stat = std.sys.Fs.lstat(path) catch { _ => fail Fault { message: "cannot read $path" } }
+    if !(stat.kind is .File) || stat.mode.to_u64() % 64 != 0 {
+        fail Fault { message: "$path must be a regular file with mode 0600" }
+    }
+    std.sys.Fs.read_text(path) catch { _ => fail Fault { message: "cannot read $path" } }
+}
+
+pub fn init_config(template: str, environment: str, access: str, tailscale: Option<str>, force: bool) -> Config
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Fault } {
+    if !is_name(template, "._-") || template == "self" || template == "current" {
+        fail Fault { message: "template must be an explicit sandbox ID" }
+    }
+    if !is_name(environment, "._-") { fail Fault { message: "invalid environment name" } }
+    if !ACCESS.split(", ").contains(access.clone()) { fail Fault { message: "access must be one of: $ACCESS" } }
+    let dir = config_dir()?
+    private_dir(dir)?
+    let path = "$dir/config.json"
+    let config = Config { template: template.clone(), environment: environment.clone(), pool: "",
+        access: access.clone(), tailscale: tailscale.clone(), environments: [] }
+    if exists(path)? {
+        let old = read_json<Config>(path)?
+        // Existing jobs are labelled with the pool ID, so it never changes.
+        config.pool = old.pool.clone()
+        config.environments = old.environments.clone()
+        if old != config && !force {
+            fail Fault { message: "$path already has other values; use --force to replace them" }
+        }
+    }
+    if config.pool.is_empty() {
+        let id = hex_id(8)?
+        config.pool = "pool-$id"
+    }
+    write_private(path, std.json.encode(config))?
+    config
+}
+
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let dir = config_dir()?
+    if !exists("$dir/config.json")? {
+        fail Fault { message: "not configured; run: boat-pool init --template BOX --environment NAME" }
+    }
+    let config = read_json<Config>("$dir/config.json")?
+    if config.template.is_empty() || config.environment.is_empty() || config.pool.is_empty() {
+        fail Fault { message: "incomplete configuration in $dir/config.json" }
+    }
+    config
+}
+
+pub fn Job.save(job: Job) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Fault } {
+    let root = state_dir()?
+    let dir = job_dir(job.job)?
+    private_dir(root)?
+    private_dir("$root/jobs")?
+    private_dir(dir)?
+    write_private("$dir/job.json", std.json.encode(job))?
+}
+
+pub fn load_job(name: str) -> Job needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    if name.len() != 20 || !name.starts_with("job-") || !std.enc.is_lower_hex(name[4..20]) {
+        fail Fault { message: "invalid job ID" }
+    }
+    let dir = job_dir(name)?
+    if !exists("$dir/job.json")? { fail Fault { message: "unknown job: $name" } }
+    let job = read_json<Job>("$dir/job.json")?
+    if job.job != name { fail Fault { message: "record of $name belongs to another job" } }
+    job
+}
+
+pub fn all_jobs() -> Vec<Job> needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let root = state_dir()?
+    if !exists("$root/jobs")? { return [] }
+    let entries = std.sys.Fs.list("$root/jobs") catch { _ => fail Fault { message: "cannot list $root/jobs" } }
+    let names = [entry.name.clone() for entry in entries if entry.name.starts_with("job-")]
+    names.sort()
+    let jobs: Vec<Job> = []
+    for name in names {
+        let dir = job_dir(name)?
+        if exists("$dir/job.json")? { jobs.push(load_job(name)?) }
+    }
+    jobs
+}
+
+/// Holds an exclusive lock file until the descriptor is closed.
+pub fn lock(path: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails { Fault } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, FILE_MODE)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, if wait { .Exclusive } else { .ExclusiveNonBlocking })?
+        fd
+    } catch {
+        std.sys.IoError { path: _, kind } => {
+            if kind is .WouldBlock { fail Fault { message: "another boat-pool command is using this job" } }
+            fail Fault { message: "cannot lock $path: $kind" }
+        },
+    }
+}

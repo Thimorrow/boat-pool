@@ -1,0 +1,152 @@
+/// Background upkeep: store patches, pause idle workers, keep the template from expiring.
+namespace boat_pool
+
+priv const IDLE_SECONDS: i64 = 300
+priv const SETUP_SECONDS: i64 = 600
+/// Boat keeps the data of a stopped sandbox for 14 days.
+priv const TEMPLATE_SECONDS: i64 = 1036800
+priv const TEMPLATE_CHECK_SECONDS: i64 = 43200
+priv const TEMPLATE_TTL: u64 = 300
+
+@derive(std.Json)
+pub struct Swept { pub job: str, pub action: str }
+
+@derive(std.Json)
+pub struct Maintained { pub template: str, pub result: str }
+
+/// Handles one job and returns what it did, or "".
+priv fn sweep_job(mut job: Job, config: Config) -> str needs { Machine } fails { Fault } {
+    let (state, until) = owned_until(job, config)?
+    if is_stopped(state) {
+        if job.phase == "paused" { return "" }
+        disconnect(mut job)?
+        job.phase = "paused"
+        job.save()?
+        return "paused"
+    }
+    if !is_running(state) { return "" }
+    if job.phase == "paused" {
+        // The user resumed it with Boat, and gets the usual time to reconnect.
+        job.phase = "resumed"
+        job.active = now_text()
+        job.save()?
+        return "resumed"
+    }
+    let action = ""
+    if job.launched && !until.is_empty() && older_than(until, -600) {
+        if activity(job)? is .Busy(_) {
+            check_time(boat(["limits", "--all"], 120)?, TTL)?
+            boat(["extend", need(job.sandbox, "sandbox")?, "--ttl", "$TTL"], 120)?
+            action = "extended"
+        }
+    }
+    if !older_than(job.active, if job.launched { IDLE_SECONDS } else { SETUP_SECONDS }) { return action }
+    if job.launched {
+        match activity(job)? {
+            .Busy(_) => {
+                job.active = now_text()
+                job.save()?
+                return action
+            },
+            .Recent => return action,
+            .Idle => {},
+        }
+        store_patch(mut job)?
+        // The export takes time, so a new turn can have started.
+        if !(activity(job)? is .Idle) { return action }
+    }
+    if owned(job, config)? == "running" { return action }
+    boat(["stop", need(job.sandbox, "sandbox")?], 300)?
+    job.phase = "pausing"
+    job.save()?
+    disconnect(mut job)?
+    "pausing"
+}
+
+/// One pass over all open jobs. Problems are kept in the job, and reported when they are new.
+pub fn sweep() -> Vec<Swept> needs { Machine } fails { Fault } {
+    let config = load_config()?
+    let swept: Vec<Swept> = []
+    for listed in all_jobs()? {
+        if listed.phase == "closed" || listed.sandbox.is_none() { continue }
+        // Another command works on this job right now.
+        let locked: Result<std.os.Fd, Fault> = try job_lock(listed.job, false)
+        let guard = match move locked { .Ok(fd) => move fd, .Err(_) => continue }
+        defer std.sys.Fs.close_quiet(move guard)
+        let job = load_job(listed.job)?
+        if job.phase == "closed" { continue }
+        let before = job.error.clone()
+        let done: Result<str, Fault> = try sweep_job(mut job, config)
+        let action = match done {
+            .Ok(text) => {
+                if (before ?? "").starts_with("sweep: ") { job.error = .None }
+                text.clone()
+            },
+            .Err(problem) => {
+                let text = if problem.gone { "the sandbox no longer exists; close this job" } else { problem.message.clone() }
+                job.error = .Some("sweep: $text")
+                if job.error == before { "" } else { "failed: $text" }
+            },
+        }
+        if job.error != before { job.save()? }
+        if !action.is_empty() { swept.push(Swept { job: job.job.clone(), action }) }
+    }
+    let root = state_dir()?
+    let stamp = "$root/template-check"
+    if older_than(std.sys.Fs.read_text(stamp) ?? "", TEMPLATE_CHECK_SECONDS) {
+        // Written first: a failure must not resume the template again every minute.
+        private_dir(root)?
+        write_private(stamp, now_text())?
+        let result: Result<Maintained, Fault> = try maintain()
+        match result {
+            .Ok(done) => if done.result != "fresh" { swept.push(Swept { job: "template", action: done.result.clone() }) },
+            .Err(problem) => swept.push(Swept { job: "template", action: "failed: ${problem.message}" }),
+        }
+    }
+    swept
+}
+
+priv fn template_info(id: str) -> std.json.Value needs { std.sys.Process } fails { Fault } {
+    let info = boat(["info", id.clone()], 120)?
+    let box = info.get("sandbox") ?? .Null
+    if text_at(box, "id") != .Some(id.clone()) { fail Fault { message: "boat info returned another sandbox" } }
+    box
+}
+
+priv fn stopped_and_saved(box: std.json.Value) -> bool {
+    let stop = box.get("stop") ?? .Null
+    is_stopped(text_at(box, "state") ?? "") && text_at(box, "snapshotVerifiedAt").is_some()
+        && text_at(stop, "status") == .Some("completed")
+}
+
+/// Starts the template for a moment when its snapshot is twelve days old, so that Boat keeps it.
+pub fn maintain() -> Maintained needs { Machine } fails { Fault } {
+    let config = load_config()?
+    let id = config.template.clone()
+    let guard = pool_lock()?
+    defer std.sys.Fs.close_quiet(move guard)
+    let box = template_info(id)?
+    if text_at(box, "dataExpiredAt").is_some() { fail Fault { message: "the snapshot of the template has expired; rebuild it" } }
+    if !stopped_and_saved(box) { fail Fault { message: "the template is not stopped with a verified snapshot" } }
+    let .Some(stopped) = text_at(box, "stoppedAt") else { fail Fault { message: "Boat reports no stop time for the template" } }
+    if !older_than(stopped, TEMPLATE_SECONDS) { return Maintained { template: id, result: "fresh" } }
+    check_time(boat(["limits", "--all"], 120)?, 3600)?
+    // The short lifetime also ends it when this process dies.
+    boat(["resume", id.clone(), "--ttl", "$TEMPLATE_TTL", "--no-wait"], 300)?
+    let limit = deadline(120)
+    while !is_running(text_at(template_info(id)?, "state") ?? "") {
+        if std.sys.Clock.now() > limit { fail Fault { message: "the template did not resume; it stops by itself" } }
+        sleep_ms(1000)
+    }
+    let checked: Result<std.json.Value, Fault> = try worker(id, "template_check", "{}", 60)
+    boat(["stop", id.clone()], 300)?
+    limit = deadline(300)
+    while true {
+        let now = template_info(id)?
+        if stopped_and_saved(now) && text_at(now, "stoppedAt") != .Some(stopped.clone()) { break }
+        if std.sys.Clock.now() > limit { fail Fault { message: "the stop of the template is not confirmed" } }
+        sleep_ms(1000)
+    }
+    if checked is .Err(problem) { fail Fault { message: problem.message.clone() } }
+    Maintained { template: id, result: "refreshed" }
+}

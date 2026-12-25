@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Offline stand-in for tailscale on a worker."""
+import json, sys
+from pathlib import Path
+
+path = Path(__file__).with_name("state.json")
+if not path.exists() or not path.read_text(): raise SystemExit("no daemon")
+state = json.loads(path.read_text())
+cmd, *args = sys.argv[2:]
+if cmd == "status":
+    print(json.dumps({"BackendState": "Running" if state["signed_in"] else "NeedsLogin",
+                      "CurrentTailnet": {"StableID": state.get("tailnet")}, "Self": {"DNSName": state.get("name", "") + "."}}))
+elif cmd == "up":
+    assert Path(args[0].removeprefix("--auth-key=file:")).read_text() == "tskey-SECRET"
+    name = next(a for a in args if a.startswith("--hostname=")).split("=")[1]
+    state = {"signed_in": True, "tailnet": "tn-1", "name": name + ".tail1.ts.net"}
+elif cmd == "serve": state["port"] = int(args[1].split("=")[1])
+elif cmd == "ip": print("100.64.0.9")
+elif cmd == "logout": state = {"signed_in": False}
+else: raise SystemExit("unexpected " + cmd)
+path.write_text(json.dumps(state))

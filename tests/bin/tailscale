@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+"""Offline stand-in for tailscale on this machine."""
+import json, os, sys
+from pathlib import Path
+
+assert sys.argv[1:] == ["status", "--json"]
+other = Path(os.environ["FAKE_ROOT"], "other-tailnet").exists()
+print(json.dumps({"BackendState": "Running", "CurrentTailnet": {"StableID": "tn-other" if other else "tn-1"}}))

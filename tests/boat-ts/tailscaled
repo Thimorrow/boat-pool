@@ -1,0 +1,3 @@
+#!/bin/sh
+echo '{"signed_in": false}' > state.json
+exec sleep 300
