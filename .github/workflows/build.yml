@@ -8,9 +8,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            target: macos-arm64
-            sha: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
           - os: ubuntu-24.04
             target: linux-x86_64
             sha: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
