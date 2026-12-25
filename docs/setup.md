@@ -16,9 +16,11 @@ Check that your T3 CLI supports pairing from stdin with `--from -`. Use compatib
 
 ## 2. Prepare the snapshot
 
+Pick unused names for the two environments. If you already have a suitable stopped template, keep it and create only the worker environment. A template created with [`--no-env`](https://docs.boat.dev/cli-reference) cannot pass agent logins to its forks through a Boat environment.
+
 ```sh
-boat env new pool-base
-boat env new pool-workers
+boat env new pool-base --safe-for-third-parties true
+boat env new pool-workers --safe-for-third-parties true
 boat new --environment pool-base --name pool-template --ttl 1800
 ```
 
@@ -32,23 +34,25 @@ boat stop "$TEMPLATE"
 boat info "$TEMPLATE"
 ```
 
-Use Python 3.11 or newer on the worker. Wait for a verified snapshot before starting a worker. If the snapshot expires, rebuild it and update your config with `boat-pool init --force --template "$TEMPLATE" --environment pool-workers`. Never publish the snapshot.
+Use Python 3.11 or newer on the worker. Wait for a verified snapshot before starting a worker. If the snapshot expires, rebuild it and update the template ID using [your current settings](../README.md#configuration). Never publish the snapshot.
 
 ## 3. Choose worker permissions
 
-Boat passes secrets and Boat credentials to a sandbox by default. Turn both off, or `boat-pool start` refuses the environment. This command also passes your configured agent logins, and leaves out GitHub access, which a public repository does not need:
+The [Safe for third parties setting](https://docs.boat.dev/environments/access) overrides the individual credential switches. If you want trusted workers to use your configured agent logins, change only the new worker environment. Keep GitHub access, secrets and Boat credentials off for the first run.
 
 ```sh
-boat env set pool-workers --agents-credentials true --github false --secrets false --boat-credentials false
+boat env set pool-workers --safe-for-third-parties false --agents-credentials true --github false --secrets false --boat-credentials false
 ```
 
-`start` also refuses an environment that adds repositories. A worker with Boat credentials could control your other sandboxes.
+Check the effective settings with `boat env list`. `start` refuses an environment that passes secrets or Boat credentials, or adds repositories. A worker with Boat credentials could control your other sandboxes.
 
 For `antigravity`, boat-pool enables the provider in T3. If the template holds an Antigravity CLI sign-in, workers reuse it. Such a template contains a credential, so never share it or its forks.
 
 Check that your provider is installed and authenticated in the worker before assigning a task. Private repositories also need read access to the target repository. Review the scope of any GitHub access you grant. Keep personal files, production secrets and unrelated repositories out of this environment.
 
-## 4. Pause idle workers
+## 4. Pause idle workers (optional)
+
+For a trial, skip this step. For ongoing use, [initialize the pool](../README.md#first-run) first and install the service from a permanent location.
 
 ```sh
 boat-pool service install

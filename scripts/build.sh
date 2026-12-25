@@ -12,5 +12,5 @@ mkdir -p dist
 blood build --release -o dist/boat-pool
 dist/boat-pool --help
 archive="boat-pool-$target.tar.gz"
-tar -czf "dist/$archive" -C dist boat-pool -C .. LICENSE README.md docs
+tar -czf "dist/$archive" -C dist boat-pool -C .. LICENSE README.md AGENTS.md docs
 (cd dist && shasum -a 256 "$archive" > "$archive.sha256")

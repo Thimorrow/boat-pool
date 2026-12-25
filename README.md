@@ -11,6 +11,8 @@ boat-pool start Thimorrow/boat-pool "$(git rev-parse HEAD)" codex claudeAgent
 
 Both workers fetch the same commit from GitHub. `start` launches T3 Code on each worker and links it to your machine. **Choose the agent and send the prompt in T3 Code.** Each fork uses Boat time immediately.
 
+Already using Boat? Give your coding agent [AGENTS.md](AGENTS.md) and ask it to try one scratch worker, show you the patch and close the worker.
+
 ## Install
 
 boat-pool is a native CLI written in [Blood](https://github.com/anomalyco/blood). Put Git, `boat` and `t3` on your PATH.
