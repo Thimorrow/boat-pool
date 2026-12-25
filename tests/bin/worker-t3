@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Offline stand-in for T3 Code on a worker."""
-import http.server, json, os, sqlite3, sys
+import http.server, json, os, socket, sqlite3, sys
 from pathlib import Path
+
+# HTTPServer looks up the host name, which can take very long on macOS CI machines.
+socket.getfqdn = lambda *_: "localhost"
 
 if sys.argv[1:3] == ["auth", "pairing"]:
     print(json.dumps({"credential": "SECRET-CREDENTIAL"})); raise SystemExit

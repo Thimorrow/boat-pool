@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Offline stand-in for the Boat CLI. Each sandbox is a directory used as HOME."""
-import datetime, hashlib, http.server, json, os, shutil, signal, subprocess, sys, urllib.request
+import datetime, hashlib, http.server, json, os, shutil, signal, socket, subprocess, sys, urllib.request
 from pathlib import Path
+
+# HTTPServer looks up the host name, which can take very long on macOS CI machines.
+socket.getfqdn = lambda *_: "localhost"
 
 root = Path(os.environ["FAKE_ROOT"])
 args = sys.argv[1:]
@@ -26,7 +29,6 @@ if cmd == "env":
 if cmd == "limits":
     out(json.loads((root / "limits.json").read_text()))
 if cmd == "fork":
-    import socket
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
     name = f"bx_{port}"
     bindir = root / name / ".local/bin"; bindir.mkdir(parents=True)

@@ -35,7 +35,7 @@ jobs:
           tar xzf blood.tar.gz -C compiler
           echo "$RUNNER_TEMP/compiler" >> "$GITHUB_PATH"
       - run: ./scripts/build.sh
-      - run: BOAT_POOL_BIN="$PWD/dist/boat-pool" python3 -m unittest discover -s tests
+      - run: BOAT_POOL_BIN="$PWD/dist/boat-pool" python3 -m unittest discover -v -s tests
       - uses: actions/upload-artifact@v4
         with:
           name: boat-pool-${{ matrix.target }}
